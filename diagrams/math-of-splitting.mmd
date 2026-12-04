@@ -1,11 +1,18 @@
 flowchart LR
-    subgraph W["Model W (one layer's weight matrix)"]
-        W1["Machine 1: W1 (rows 0..n/2)"]
-        W2["Machine 2: W2 (rows n/2..n)"]
+    %% Splitting W by columns instead (output dimension N) gives
+    %% Y = [X·W1 | X·W2] — concatenation, not addition.
+    subgraph X["Input X (split along the contraction dimension)"]
+        X1["Machine 1: X1 (columns 0..k/2)"]
+        X2["Machine 2: X2 (columns k/2..k)"]
     end
-    X["Input X (same on both)"]
-    X --> W1
-    X --> W2
-    W1 -->|partial P1 = X·W1| S["All-reduce: P1 + P2"]
-    W2 -->|partial P2 = X·W2| S
+    subgraph W["Weight W (split by rows, same K-split as X's columns)"]
+        W1["Machine 1: W1 (rows 0..k/2)"]
+        W2["Machine 2: W2 (rows k/2..k)"]
+    end
+    X1 --> P1["P1 = X1·W1"]
+    W1 --> P1
+    X2 --> P2["P2 = X2·W2"]
+    W2 --> P2
+    P1 --> S["Sum: P1 + P2"]
+    P2 --> S
     S --> Y["Output Y = X·W  ✓"]

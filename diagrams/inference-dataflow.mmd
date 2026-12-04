@@ -4,7 +4,7 @@ flowchart TB
         L1["Layers 1..20 matmul (local)"]
         K1["KV cache blocks (local)"]
     end
-    M1 -->|hidden state + KV over LAN| M2
+    M1 -->|hidden state over LAN| M2
     subgraph M2["Machine B — holds layers 21..40 (weights streamed here)"]
         L2["Layers 21..40 matmul (local)"]
         K2["KV cache blocks (local)"]

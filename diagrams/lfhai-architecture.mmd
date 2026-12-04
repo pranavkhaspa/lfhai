@@ -1,6 +1,6 @@
 flowchart TB
     subgraph Coord["Coordinator node (must hold the GGUF file)"]
-        L["llama-server\n-m model.gguf\n--rpc hostA:50053,hostB:50052\n--fit-target 50000"]
+        L["llama-server\n-m model.gguf\n--rpc hostA:50053,hostB:50052\n--fit-target MIb"]
         GGUF["GGUF model file (e.g. 70B Q4_K_M ≈ 40 GiB)"]
         GGUF -.-> L
     end

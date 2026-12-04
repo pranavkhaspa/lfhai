@@ -1,6 +1,6 @@
 # Core - How Models Are Split, Aggregated, and Run Across Machines
 
-This document explains, in detail, why a single model can be separated across machines and how it can be aggregated and executed on a pool of heterogeneous hardware. It covers the general ML-inference parallelism techniques, then grounds them in how **lfhai** actually does it (llama.cpp's RPC backend, per-tensor placement over a private LAN), with the concrete commands, planner logic, and fallback behavior used by this repository.
+This document explains, in detail, why a single model can be separated across machines and how it can be aggregated and executed on a pool of heterogeneous hardware. It covers the general ML-inference parallelism techniques, then grounds them in how **lfhai** actually does it (llama.cpp's RPC backend, layer-split placement over a private LAN), with the concrete commands, planner logic, and fallback behavior used by this repository.
 
 All diagrams live in `diagrams/` next to this file (SVG + PNG rendered from the `.mmd` Mermaid sources).
 
@@ -14,13 +14,12 @@ Every transformer layer is a matrix multiplication (plus elementwise ops). For o
 Y = X · W
 ```
 
-where `X` is the input activation and `W` is the weight matrix. Matrix multiplication is **linear**, which means:
+where `X` is the input activation and `W` is the weight matrix. Matrix multiplication is **linear**, so `W` (and `X`) can be partitioned and the results recombined. There are two valid ways to split one matmul, and they recombine differently:
 
-- Split `W` into two halves `W1` and `W2`.
-- Compute the partial products `P1 = X·W1` and `P2 = X·W2` in parallel.
-- `Y = P1 + P2` - the partial results are simply added back together.
+- **Split along the contraction (K) dimension.** Partition `X` by columns, `X = [X1 | X2]`, and `W` by rows, `W = [W1; W2]` (same K-split). Each machine computes a partial product `P1 = X1·W1` and `P2 = X2·W2`, and the results are **added**: `Y = P1 + P2`.
+- **Split along the output (N) dimension.** Partition `W` by columns, `W = [W1 | W2]`. Each machine computes `P1 = X·W1` and `P2 = X·W2` for a different block of outputs, and the results are **concatenated**: `Y = [P1 | P2]`.
 
-Because the full product is the sum of the partial products, the work can be distributed and the answers aggregated. This linearity is the foundation of all the parallelism schemes below.
+Either way the work is distributed and the answers aggregated without changing the result. This linearity is the foundation of all the parallelism schemes below.
 
 ![How the math of splitting works](diagrams/math-of-splitting.png)
 
@@ -54,7 +53,7 @@ These are the standard techniques for running models that do not fit on a single
 ### 2.3 Pipeline Parallelism
 
 - **Split the layer stack into stages**: machine 1 runs layers 1..N/2, machine 2 runs layers N/2+1..N, etc.
-- The hidden state (and KV cache) is passed from one stage to the next, like a pipeline.
+- The hidden state is passed from one stage to the next; each stage keeps the KV cache for its own layers, like a pipeline.
 - Each machine only needs enough memory for its own slice of layers.
 
 **Best for:** when the model fits in memory across machines but not on one.
@@ -96,9 +95,9 @@ The practical rule: **data/tensor/pipeline parallelism each trade compute for co
 
 ## 3. How lfhai Actually Does It: llama.cpp RPC Pooling
 
-lfhai takes a different, more consumer-friendly approach than Megatron-style tensor parallelism. Instead of slicing every layer's weights across all machines and doing an all-reduce every layer, it uses **llama.cpp's RPC backend** to perform **per-tensor placement**: each individual tensor (a layer's weights, a KV cache block) is assigned to exactly one machine, and the compute for that tensor is performed on the machine that holds it. The coordinator (running `llama-server`) streams weights to the right endpoint and sends activations over the LAN.
+lfhai takes a different, more consumer-friendly approach than Megatron-style tensor parallelism. Instead of slicing every layer's weights across all machines and doing an all-reduce every layer, it uses **llama.cpp's RPC backend** in its default **layer-split** mode (`-sm layer`): whole layers (their weight tensors and KV cache blocks) are assigned to one machine, and the compute for those layers runs on the machine that holds them. Weights are distributed across the pool in proportion to each device's advertised memory, and the `llama-server` host (the plan's "coordinator") streams weights to the right endpoint and sends activations over the LAN.
 
-This is best described as **memory/compute pooling across heterogeneous consumer hardware**, not Megatron-style tensor parallelism.
+This is best described as **memory/compute pooling across heterogeneous consumer hardware**, not Megatron-style tensor parallelism. (llama.cpp also has an opt-in `-sm tensor` mode; lfhai does not use it.)
 
 ### 3.1 The Architecture
 
@@ -133,12 +132,13 @@ Relevant worker configuration (from `lfhai/worker.py`):
 |---|---|---|
 | `llamacpp_rpc_bin` | `ggml-rpc-server` | The RPC server binary (falls back to `rpc-server` if not found) |
 | `rpc_bind_host` | `127.0.0.1` | Host the RPC server binds to (must be reachable over the LAN to pool) |
-| `rpc_port` | `50052` | CPU RPC port |
-| `rpc_cpu_memory_mb` | `0` | CPU memory to advertise (0 = auto) |
-| `rpc_gpu_port` | `50052` | GPU RPC port |
-| `rpc_gpu_memory_mb` | `0` | GPU memory to advertise (0 = auto) |
-| `rpc_no_comm` | `True` | When true, forces plain TCP RPC (see `GGML_RPC_NO_COMM` below) |
-| `fit_target_mib` | `0` | Per-worker fit target |
+| `rpc_port` | `50052` | Generic/legacy RPC port (used when neither a CPU nor GPU lane is configured) |
+| `rpc_cpu_port` | `50053` | CPU RPC lane port |
+| `rpc_cpu_memory_mb` | `0` | CPU memory to advertise (0 = auto, ~70% of available RAM) |
+| `rpc_gpu_port` | `50052` | GPU RPC lane port |
+| `rpc_gpu_memory_mb` | `0` | GPU memory to advertise (0 = auto, ~80% of free VRAM) |
+| `rpc_no_comm` | `True` | When true, disables worker↔worker collective communication (see `GGML_RPC_NO_COMM` below) |
+| `fit_target_mib` | `0` | `llama-server` `--fit-target` value (per-device memory margin for `--fit`) |
 
 ### 3.3 The Coordinator Side: Loading and Serving
 
@@ -152,12 +152,12 @@ llama-server -m model.gguf --host 127.0.0.1 --port <port> \
 
 What llama.cpp then does:
 
-1. **Tensor placement** - assigns each tensor to one of the RPC endpoints.
-2. **Weight streaming** - streams the weight bytes for a tensor to the endpoint that holds it.
-3. **Remote compute** - when a layer needs to run, the activation is sent to the machine that holds that tensor's weights, the matmul is computed there, and the result is sent back.
+1. **Placement** - assigns each layer's weights (and KV cache blocks) to one of the RPC endpoints.
+2. **Weight streaming** - streams the weight bytes for a layer to the endpoint that holds it.
+3. **Remote compute** - when a layer needs to run, the activation is sent to the machine that holds that layer's weights, the matmul is computed there, and the resulting hidden state is sent back.
 4. **KV cache distribution** - the KV cache is also distributed across RPC endpoints.
 
-`--fit-target` controls the **total allowed memory across the pool**. It tells llama.cpp how much total memory the distributed model is allowed to use.
+`--fit-target` is llama.cpp's **per-device memory margin** for `--fit` auto-fitting (default 1024 MiB); it tells llama.cpp how much memory to keep free on each device, not a total pool budget. lfhai computes a value from the model estimate (`model_size × 1.18`, see the planner below) and passes it through.
 
 ### 3.4 The Inference Data Flow
 
@@ -165,18 +165,17 @@ During inference, a token's activation travels from stage to stage. Each stage's
 
 ![Inference data flow through the RPC pool](diagrams/inference-dataflow.png)
 
-- The hidden state (and KV cache) is passed between the machines that hold successive layers.
-- Each machine does its local matmul for the layers it holds, then forwards the result.
+- The hidden state is passed between the machines that hold successive layers; each machine's KV cache blocks stay resident on the device that holds those layers.
+- Each machine does its local matmul for the layers it holds, then forwards the resulting hidden state.
 
 ### 3.5 The Planner: Capacity Checks and Placement
 
 `lfhai/planner.py` decides whether and how a model can be placed on the cluster. Its logic:
 
-1. **Estimate the model's resident bytes** from the GGUF metadata (`read_gguf_info` → `estimated_runtime_bytes`), falling back to the advertised size, then to name-based estimation (regex over the model name).
-2. **Sum the advertised RPC capacity** of all workers (`rpc_capacity_bytes`).
-3. **Require pool capacity ≥ model_size × 1.18** (the `1.18` is the `SINGLE_NODE_HEADROOM` constant - a safety margin).
-4. **Select the coordinator** (GPU-first, then most RPC capacity).
-5. **Build an `ExecutionPlan`** with `members` as `(endpoint, memory_bytes)` pairs.
+1. **Estimate the model's resident bytes** from the GGUF metadata (`read_gguf_info` → `estimated_runtime_bytes`), falling back to the advertised size, then to name-based estimation (regex over the model name). The required capacity is `model_size × 1.18` (the `1.18` is the `SINGLE_NODE_HEADROOM` constant - a safety margin).
+2. **Try a single node first.** Rank the nodes that have the model (GPU-first, then most RPC capacity) and use the first one whose capacity ≥ required bytes; this produces an `ollama` or single-node `llamacpp` plan and no pool is built.
+3. **Otherwise build an RPC pool.** Sum the advertised RPC capacity of the workers (`rpc_capacity_bytes`), selecting a coordinator (a worker holding the GGUF file, GPU-first then most capacity) and then other RPC workers until the total ≥ required.
+4. **Build an `RPC_POOL` `ExecutionPlan`** with `members` as `(endpoint, memory_bytes)` pairs.
 
 ![Planner decision flow](diagrams/planner.png)
 
@@ -186,14 +185,14 @@ If the pool capacity is insufficient, the planner raises `PlanningError` ("canno
 
 `_get_or_start_llama_server` is resilient:
 
-- It **retries with fewer peers** using `_llama_fallback_endpoints`.
-- If the full endpoint list fails, it **disables `--fit-target`** and retries.
+- It **retries with fewer peers** using `_llama_fallback_endpoints` (drops the last endpoint, then the next, and so on).
+- For each endpoint subset it first tries with `--fit-target`, then retries with `--fit-target` disabled (`0`).
 
-This lets the system degrade gracefully (use a smaller subset of the pool) rather than failing outright.
+This lets the system degrade gracefully (use a smaller subset of the pool, or no fit target) rather than failing outright.
 
 ### 3.7 Communication Mode: `GGML_RPC_NO_COMM=1`
 
-`GGML_RPC_NO_COMM=1` forces **plain TCP RPC** rather than shared-memory/NCCL-style communication. This is the right mode for a multi-machine LAN where the machines do not share memory and may not have high-speed interconnects. (The worker's `rpc_no_comm` default is `True`.)
+`GGML_RPC_NO_COMM=1` disables llama.cpp's **worker↔worker collective communication** (the peer-to-peer all-reduce path used for 2-rank tensor splitting), so all traffic is relayed through the client/coordinator instead of being exchanged directly between RPC workers. This is the right default for a multi-machine LAN where workers may not be able to reach each other and layer splitting is used anyway. (The worker's `rpc_no_comm` default is `True`.) Transport-level TCP-vs-RDMA is a separate concern: use `GGML_RPC_NO_RDMA` to force plain TCP.
 
 ---
 
@@ -201,12 +200,12 @@ This lets the system degrade gracefully (use a smaller subset of the pool) rathe
 
 | Dimension | Megatron-style Tensor Parallelism | lfhai (llama.cpp RPC) |
 |---|---|---|
-| **What is split** | Each layer's weights are sliced across all machines | Each whole tensor is placed on one machine |
+| **What is split** | Each layer's weights are sliced across all machines | Whole layers (weights + KV cache) are placed on machines |
 | **Communication per layer** | All-reduce every layer | Point-to-point LAN (activation to the machine holding the weights) |
 | **Best hardware** | High-end multi-GPU nodes with fast interconnects (NVLink/IB) | Heterogeneous consumer hardware (laptops, old desktops, mixed CPU/GPU) |
 | **Interconnect requirement** | Very fast | Plain LAN is OK (TCP RPC) |
-| **Complexity** | High (collectives, sharding) | Lower (per-tensor placement, no collectives) |
-| **Memory model** | All machines hold a shard of every layer | Each machine holds specific tensors; the rest are remote |
+| **Complexity** | High (collectives, sharding) | Lower (layer placement, no collectives) |
+| **Memory model** | All machines hold a shard of every layer | Each machine holds specific layers; the rest are remote |
 
 lfhai is optimized for the "many cheap, mismatched machines" scenario. Megatron-style TP is optimized for the "few expensive machines with fast interconnect" scenario.
 
@@ -217,7 +216,7 @@ lfhai is optimized for the "many cheap, mismatched machines" scenario. Megatron-
 The fundamental trade-off is **memory pooling vs. latency**:
 
 - **Memory pooling** (lfhai's approach) lets you run models much larger than any single machine can hold, by spreading weights and KV cache across the pool.
-- **Cost:** each layer's activation must travel to the machine holding that layer's weights and back. That adds network latency on top of compute.
+- **Cost:** each layer's activation must travel to the machine holding that layer's weights, adding network latency to every hop.
 
 So:
 
