@@ -1,0 +1,33 @@
+flowchart TB
+    subgraph DataParallel["Data parallelism — replicate model, split the batch"]
+        A1["Machine 1: full model + batch shard 1"]
+        A2["Machine 2: full model + batch shard 2"]
+        AG1["All-reduce: average gradients"]
+        A1 --> AG1
+        A2 --> AG1
+        AG1 -.-> NP1["Limit: whole model must fit on ONE machine"]
+    end
+    subgraph TensorParallel["Tensor parallelism — split each layer's weights across all machines"]
+        B1["Machine 1: half of EVERY layer's weights"]
+        B2["Machine 2: half of EVERY layer's weights"]
+        AG2["All-reduce after EVERY layer"]
+        B1 --> AG2
+        B2 --> AG2
+        AG2 -.-> NP2["Limit: needs fast interconnect (NVLink / InfiniBand)"]
+    end
+    subgraph PipelineParallel["Pipeline parallelism — split the layer stack into stages"]
+        C1["Machine 1: layers 1..N/2"]
+        C2["Machine 2: layers N/2+1..N"]
+        AG3["Pass hidden state between stages"]
+        C1 --> AG3
+        AG3 --> C2
+        AG3 -.-> NP3["Limit: latency = sum of all stages (overlap with micro-batches)"]
+    end
+    subgraph MoE["Expert parallelism — MoE models only"]
+        D1["Machine 1: experts 1..k"]
+        D2["Machine 2: experts k+1..2k"]
+        AG4["All-to-all: route tokens to the active experts"]
+        D1 --> AG4
+        D2 --> AG4
+        AG4 -.-> NP4["Limit: only active experts compute per token"]
+    end

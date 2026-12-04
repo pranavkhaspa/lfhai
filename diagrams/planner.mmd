@@ -1,0 +1,12 @@
+flowchart TB
+    A["Model requested (70B Q4_K_M)"] --> B["Estimate bytes (GGUF metadata, then name)"]
+    B --> C["Sum advertised RPC capacity of all workers"]
+    C --> D{"Pool ≥ model × 1.18?"}
+    D -->|yes| E["Pick coordinator (GPU first, then most capacity)"]
+    E --> F["Build ExecutionPlan (member list)"]
+    F --> H["Start llama-server --rpc with endpoints"]
+    H --> I{"Server started?"}
+    I -->|yes| J["Serve inference"]
+    I -->|no| K["Retry with fewer endpoints\n(disable --fit-target)"]
+    K --> I
+    D -->|no| G["PlanningError: cannot place on current cluster"]

@@ -1,0 +1,11 @@
+flowchart LR
+    subgraph W["Model W (one layer's weight matrix)"]
+        W1["Machine 1: W1 (rows 0..n/2)"]
+        W2["Machine 2: W2 (rows n/2..n)"]
+    end
+    X["Input X (same on both)"]
+    X --> W1
+    X --> W2
+    W1 -->|partial P1 = X·W1| S["All-reduce: P1 + P2"]
+    W2 -->|partial P2 = X·W2| S
+    S --> Y["Output Y = X·W  ✓"]

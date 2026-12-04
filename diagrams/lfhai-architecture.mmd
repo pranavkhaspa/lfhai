@@ -1,0 +1,26 @@
+flowchart TB
+    subgraph Coord["Coordinator node (must hold the GGUF file)"]
+        L["llama-server\n-m model.gguf\n--rpc hostA:50053,hostB:50052\n--fit-target 50000"]
+        GGUF["GGUF model file (e.g. 70B Q4_K_M ≈ 40 GiB)"]
+        GGUF -.-> L
+    end
+    subgraph Pool["RPC pool (private LAN)"]
+        subgraph W1["Worker A — laptop · 16 GB RAM"]
+            R1["ggml-rpc-server\n--port 50053 --mem 1536 --cache"]
+        end
+        subgraph W2["Worker B — GPU box · 24 GB VRAM"]
+            R2["ggml-rpc-server\n--port 50052 --mem 9000 --cache"]
+        end
+        subgraph W3["Worker C — old desktop · 32 GB RAM"]
+            R3["ggml-rpc-server\n--port 50051 --mem 8192 --cache"]
+        end
+    end
+    L -->|1. load: stream layer weights over LAN| R1
+    L -->|1. load: stream layer weights over LAN| R2
+    L -->|1. load: stream layer weights over LAN| R3
+    R1 -->|2. infer: remote matmul + KV cache| L
+    R2 -->|2. infer: remote matmul + KV cache| L
+    R3 -->|2. infer: remote matmul + KV cache| L
+    R1 -.->|advertised capacity: 1.5 GiB| L
+    R2 -.->|advertised capacity: 9 GiB| L
+    R3 -.->|advertised capacity: 8 GiB| L

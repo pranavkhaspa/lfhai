@@ -1,0 +1,14 @@
+flowchart TB
+    T["Token in"] --> M1
+    subgraph M1["Machine A — holds layers 1..20 (weights streamed here)"]
+        L1["Layers 1..20 matmul (local)"]
+        K1["KV cache blocks (local)"]
+    end
+    M1 -->|hidden state + KV over LAN| M2
+    subgraph M2["Machine B — holds layers 21..40 (weights streamed here)"]
+        L2["Layers 21..40 matmul (local)"]
+        K2["KV cache blocks (local)"]
+    end
+    M2 -->|hidden state| OUT["Output token"]
+    L1 --> K1
+    L2 --> K2
