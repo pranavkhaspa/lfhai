@@ -207,3 +207,36 @@ curl -s -X POST localhost:8000/v1/messages -H 'content-type: application/json' \
 # services
 systemctl --user restart lfhai-gateway lfhai-worker-gpu lfhai-worker-cpu
 ```
+
+## 13. Laptop CPU-RPC lane (tailnet 100.73.196.13)
+
+The 8 GB Linux laptop now contributes a real CPU RPC shard (previously Ollama-only).
+
+- Node `worker-pro-D9rxOw`, worker API `:8011`, RPC `100.73.196.13:50055` (cpu, 4608 MiB).
+- Persistent via systemd **user** unit `lfhai-worker-laptop.service` (`Restart=always`,
+  `ExecStartPre` waits for the `tailscale0` IP); `loginctl enable-linger pro` = yes
+  (worked without sudo).
+- Creds: `/home/pro/.lfhai/rpc-laptop-creds.json` (token via
+  `lfh token create --host 100.99.209.70`).
+- llama.cpp CPU binaries copied from pro to `/home/pro/llama-rpc/`
+  (`ggml-rpc-server` + `libggml.so.1*`, `libggml-base.so.1*`, `libggml-rpc.so`,
+  `libggml-cpu-*.so`; the 232 MB `libggml-cuda.so` was omitted). Runs CPU-only.
+- Venv repair (system Python upgraded 3.13→3.14, breaking the venv): re-pinned
+  `~/.lfhai/venv/bin/python3` → `/usr/bin/python3.13` and symlinked
+  `site-packages/lfhai` → `/home/pro/lfhai/lfhai` so repo edits are live.
+- Deleted stale laptop rows `worker-pro-hubollama-H1_PUg` and `worker-pro-hvw6Xw`.
+
+Capacity math for `Qwen4-35B-A3B-abliterated-Mix-31G` (required 37030 MiB / 36.16 GiB):
+online pool = 29144 MiB / 28.46 GiB = pro gpu 11000 + pro cpu 12000 + uno-q 1536 +
+laptop 4608. Adding **both** phones (+4096 each) → 37336 MiB / 36.46 GiB → fits with
+~306 MiB margin. **One phone is not enough** (33240 MiB). At setup time only the
+Infinix was reachable; the CPH2569 was absent.
+
+The laptop advertises 4608 MiB vs ~4.6 GB free, but placement uses at most ~85% of each
+lane's budget (`required = 1.18 × model_size`), so actual laptop weight use ≈ 3.9 GB.
+
+Restart / logs:
+```bash
+systemctl --user restart lfhai-worker-laptop.service
+journalctl --user -u lfhai-worker-laptop.service -n 40
+```
