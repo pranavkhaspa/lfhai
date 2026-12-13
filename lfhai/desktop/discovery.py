@@ -79,7 +79,10 @@ def tailscale_ipv4() -> str | None:
     if exe:
         try:
             out = subprocess.run(
-                [exe, "ip", "-4"], capture_output=True, text=True, timeout=4,
+                [exe, "ip", "-4"],
+                capture_output=True,
+                text=True,
+                timeout=4,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             for line in out.stdout.splitlines():
@@ -88,6 +91,17 @@ def tailscale_ipv4() -> str | None:
                     return ip
         except Exception:
             pass
+    # Fallback: read interface addresses directly (works inside a frozen app
+    # where the external tailscale CLI may not be reachable).
+    try:
+        import psutil
+
+        for addrs in psutil.net_if_addrs().values():
+            for addr in addrs:
+                if addr.family == socket.AF_INET and _is_tailnet_ip(addr.address):
+                    return addr.address
+    except Exception:
+        pass
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
@@ -110,7 +124,6 @@ def advertise_ipv4(controller_url: str = "") -> str:
     if _is_tailnet_ip(host):
         return tailscale_ipv4() or local_ipv4()
     return local_ipv4()
-
 
 
 def _probe(host: str, port: int = CONTROLLER_PORT, timeout: float = PROBE_TIMEOUT) -> str | None:
@@ -141,7 +154,10 @@ def _tailscale_hosts() -> list[str]:
     hosts: list[str] = []
     try:
         out = subprocess.run(
-            [exe, "status", "--json"], capture_output=True, text=True, timeout=4,
+            [exe, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=4,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         data = json.loads(out.stdout or "{}")
@@ -176,10 +192,14 @@ def _gateway_hosts() -> list[str]:
     # Windows: parse `ipconfig` for the default gateway.
     try:
         out = subprocess.run(
-            ["ipconfig"], capture_output=True, text=True, timeout=4,
+            ["ipconfig"],
+            capture_output=True,
+            text=True,
+            timeout=4,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        for match in re.finditer(r"(?:Default Gateway|Default Gateway \. )\S*\s*:\s*([0-9.]+)", out.stdout):
+        pattern = r"(?:Default Gateway|Default Gateway \. )\S*\s*:\s*([0-9.]+)"
+        for match in re.finditer(pattern, out.stdout):
             hosts.append(match.group(1))
     except Exception:
         pass
@@ -257,9 +277,7 @@ def discover_hub(scan: bool = True, deadline: float = 6.0) -> HubDiscovery | Non
 
     found: HubDiscovery | None = None
     with concurrent.futures.ThreadPoolExecutor(max_workers=64) as pool:
-        futures = {
-            pool.submit(_probe, host): (host, via) for host, via in candidates
-        }
+        futures = {pool.submit(_probe, host): (host, via) for host, via in candidates}
         for fut in concurrent.futures.as_completed(futures, timeout=deadline):
             base = fut.result()
             if not base:

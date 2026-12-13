@@ -120,7 +120,8 @@ def _anthropic_to_openai(body: dict) -> dict:
                 if btype == "text":
                     parts.append(block.get("text", ""))
                 elif btype == "tool_use":
-                    parts.append(f"[tool_use {block.get('name')}: {json.dumps(block.get('input'))}]")
+                    tool = f"[tool_use {block.get('name')}: {json.dumps(block.get('input'))}]"
+                    parts.append(tool)
                 elif btype == "tool_result":
                     inner = block.get("content")
                     if isinstance(inner, str):

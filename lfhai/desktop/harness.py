@@ -10,13 +10,16 @@ loaded on the cluster.
 
 from __future__ import annotations
 
+import glob
 import json
+import logging
 import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ALIAS = "lfhai-default"
+log = logging.getLogger("lfhai.desktop.harness")
 
 
 @dataclass
@@ -54,33 +57,130 @@ def _harness_dir() -> Path:
     return d
 
 
+def _search_dirs() -> list[str]:
+    """Directories where user-installed CLIs live, even under a bare GUI PATH.
+
+    A desktop session launched from a menu often has only ``/usr/bin:/bin`` in
+    ``$PATH``, so harnesses installed in ``~/.local/bin`` or ``~/.opencode/bin``
+    are invisible. We always probe the usual install locations explicitly.
+    """
+    dirs: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str | None) -> None:
+        if not path:
+            return
+        path = os.path.expanduser(path)
+        if path and path not in seen and os.path.isdir(path):
+            seen.add(path)
+            dirs.append(path)
+
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        add(entry)
+    for rel in (
+        ".local/bin",
+        ".opencode/bin",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".cargo/bin",
+        ".local/share/npm/bin",
+        ".volta/bin",
+        ".asdf/shims",
+        "go/bin",
+        "bin",
+        ".deno/bin",
+        ".local/share/pnpm",
+    ):
+        add(str(_home() / rel))
+    for pattern in (
+        "~/.nvm/versions/node/*/bin",
+        "~/.local/share/fnm/node-versions/*/installation/bin",
+        "~/.fnm/aliases/default/bin",
+    ):
+        for path in glob.glob(os.path.expanduser(pattern)):
+            add(path)
+    for rel in ("/usr/local/bin", "/usr/bin", "/bin", "/snap/bin", "/opt/homebrew/bin"):
+        add(rel)
+    return dirs
+
+
+_SEARCH_DIRS_CACHE: list[str] | None = None
+
+
+def _dirs() -> list[str]:
+    global _SEARCH_DIRS_CACHE
+    if _SEARCH_DIRS_CACHE is None:
+        _SEARCH_DIRS_CACHE = _search_dirs()
+    return _SEARCH_DIRS_CACHE
+
+
 def _which(*names: str) -> str:
+    exts = [""]
+    if os.name == "nt":
+        exts = [".exe", ".cmd", ".bat", ".ps1", ""]
     for name in names:
-        path = shutil.which(name)
-        if path:
-            return path
+        if not name:
+            continue
+        # Absolute path given directly.
+        if os.path.sep in name:
+            if os.path.isfile(name):
+                return name
+            continue
+        found = shutil.which(name)
+        if found:
+            return found
+        for directory in _dirs():
+            for ext in exts:
+                candidate = os.path.join(directory, name + ext)
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    return candidate
     return ""
 
 
+# key -> (label, binary names, config paths that imply installation)
+_HARNESSES: dict[str, tuple[str, tuple[str, ...], tuple[Path, ...]]] = {
+    "claude": ("Claude Code", ("claude",), (Path(".claude"), Path(".config/claude"))),
+    "opencode": ("opencode", ("opencode",), (Path(".config/opencode"), Path(".opencode"))),
+    "codex": ("Codex CLI", ("codex",), (Path(".codex"),)),
+    "pi": ("pi harness", ("pi",), ()),
+    "aider": ("Aider", ("aider",), (Path(".aider.conf.yml"),)),
+}
+
+
+def _installed_config(spec_paths: tuple[Path, ...]) -> bool:
+    for rel in spec_paths:
+        candidate = rel if rel.is_absolute() else _home() / rel
+        if candidate.exists():
+            return True
+    return False
+
+
 def detect_all() -> dict[str, ToolStatus]:
-    return {
-        "claude": ToolStatus(
-            "claude", "Claude Code", bool(_which("claude")), _which("claude"),
-            "Install: npm i -g @anthropic-ai/claude-code",
-        ),
-        "opencode": ToolStatus(
-            "opencode", "opencode", bool(_which("opencode")), _which("opencode"),
-            "Install: curl -fsSL https://opencode.ai/install | bash",
-        ),
-        "pi": ToolStatus(
-            "pi", "pi harness", bool(_which("pi")), _which("pi"),
-            "Set OPENAI_BASE_URL to the lfhai gateway in your pi config.",
-        ),
-    }
+    statuses: dict[str, ToolStatus] = {}
+    for key, (label, binaries, config_paths) in _HARNESSES.items():
+        binary = _which(*binaries)
+        installed = bool(binary) or _installed_config(config_paths)
+        hint = ""
+        if not installed:
+            hint = {
+                "claude": "Install: npm i -g @anthropic-ai/claude-code",
+                "opencode": "Install: curl -fsSL https://opencode.ai/install | bash",
+                "codex": "Install: npm i -g @openai/codex",
+                "pi": "Install the pi CLI, then CONNECT.",
+                "aider": "Install: pipx install aider-chat",
+            }.get(key, "")
+        statuses[key] = ToolStatus(key, label, installed, binary, hint)
+    return statuses
+
+
+def detected_keys() -> list[str]:
+    return [k for k, s in detect_all().items() if s.installed]
 
 
 # --------------------------------------------------------------------- opencode
-def _configure_opencode(openai_base: str, model: str) -> ConfigureResult:
+def _configure_opencode(
+    openai_base: str, model: str, models: list[str] | None = None
+) -> ConfigureResult:
     path = _config_dir() / "opencode" / "opencode.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     data: dict = {}
@@ -91,19 +191,27 @@ def _configure_opencode(openai_base: str, model: str) -> ConfigureResult:
         except Exception:
             data = {}
     providers = data.setdefault("provider", {})
+    catalog: dict[str, dict[str, str]] = {ALIAS: {"name": f"{model} (pool auto)"}}
+    for mid in models or []:
+        catalog[mid] = {"name": mid}
     providers["lfhai"] = {
         "npm": "@ai-sdk/openai-compatible",
         "name": "lfhai cluster",
         "options": {"baseURL": openai_base, "apiKey": "lfhai"},
-        "models": {ALIAS: {"name": model}},
+        "models": catalog,
     }
     data["model"] = f"lfhai/{ALIAS}"
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    notes = [
+        f"Model alias '{ALIAS}' -> '{model}' is resolved by the gateway.",
+        f"{len(catalog)} model(s) selectable: lfhai/{ALIAS}"
+        + (f" + {len(catalog) - 1} pooled" if len(catalog) > 1 else ""),
+    ]
     return ConfigureResult(
         key="opencode",
         files=[str(path)],
-        run_command="opencode",
-        notes=[f"Model alias '{ALIAS}' -> '{model}' is resolved by the gateway."],
+        run_command=_which("opencode") or "opencode",
+        notes=notes,
     )
 
 
@@ -136,7 +244,8 @@ def _configure_claude(gateway_url: str, model: str) -> ConfigureResult:
         "ANTHROPIC_MODEL": ALIAS,
         "ANTHROPIC_SMALL_FAST_MODEL": ALIAS,
     }
-    wrapper = _write_wrapper("claude-lfhai", env, "claude")
+    exe = _which("claude") or "claude"
+    wrapper = _write_wrapper("claude-lfhai", env, exe)
     return ConfigureResult(
         key="claude",
         files=[wrapper],
@@ -160,7 +269,7 @@ def _configure_pi(openai_base: str, model: str) -> ConfigureResult:
     }
     envfile = _harness_dir() / "pi.env"
     envfile.write_text("\n".join(f"{k}={v}" for k, v in env.items()) + "\n", encoding="utf-8")
-    wrapper = _write_wrapper("pi-lfhai", env, "pi")
+    wrapper = _write_wrapper("pi-lfhai", env, _which("pi") or "pi")
     return ConfigureResult(
         key="pi",
         files=[str(envfile), wrapper],
@@ -170,13 +279,93 @@ def _configure_pi(openai_base: str, model: str) -> ConfigureResult:
     )
 
 
+# ------------------------------------------------------------------------ codex
+def _configure_codex(openai_base: str, model: str) -> ConfigureResult:
+    env = {
+        "OPENAI_BASE_URL": openai_base,
+        "OPENAI_API_BASE": openai_base,
+        "OPENAI_API_KEY": "lfhai",
+        "OPENAI_MODEL": ALIAS,
+        "LFHAI_MODEL": model,
+    }
+    envfile = _harness_dir() / "codex.env"
+    envfile.write_text("\n".join(f"{k}={v}" for k, v in env.items()) + "\n", encoding="utf-8")
+    wrapper = _write_wrapper("codex-lfhai", env, _which("codex") or "codex")
+    return ConfigureResult(
+        key="codex",
+        files=[str(envfile), wrapper],
+        env=env,
+        run_command=wrapper,
+        notes=[f"Codex uses the OpenAI-compatible base URL; model alias -> '{model}'."],
+    )
+
+
+# ------------------------------------------------------------------------ aider
+def _configure_aider(openai_base: str, model: str) -> ConfigureResult:
+    env = {
+        "OPENAI_BASE_URL": openai_base,
+        "OPENAI_API_BASE": openai_base,
+        "OPENAI_API_KEY": "lfhai",
+        "LFHAI_MODEL": model,
+    }
+    envfile = _harness_dir() / "aider.env"
+    envfile.write_text("\n".join(f"{k}={v}" for k, v in env.items()) + "\n", encoding="utf-8")
+    wrapper = _write_wrapper("aider-lfhai", env, _which("aider") or "aider")
+    return ConfigureResult(
+        key="aider",
+        files=[str(envfile), wrapper],
+        env=env,
+        run_command=wrapper,
+        notes=[f"Aider uses the OpenAI-compatible base URL; pick model '{ALIAS}'."],
+    )
+
+
 # ---------------------------------------------------------------- public entry
-def configure(key: str, gateway_url: str, openai_base: str, model: str) -> ConfigureResult:
+def configure(
+    key: str,
+    gateway_url: str,
+    openai_base: str,
+    model: str,
+    models: list[str] | None = None,
+) -> ConfigureResult:
     key = key.lower()
     if key == "opencode":
-        return _configure_opencode(openai_base, model)
+        return _configure_opencode(openai_base, model, models)
     if key in ("claude", "claude-code", "claudecode"):
         return _configure_claude(gateway_url, model)
+    if key == "codex":
+        return _configure_codex(openai_base, model)
     if key == "pi":
         return _configure_pi(openai_base, model)
+    if key == "aider":
+        return _configure_aider(openai_base, model)
     raise ValueError(f"unknown harness: {key}")
+
+
+def configure_detected(
+    gateway_url: str,
+    openai_base: str,
+    model: str,
+    models: list[str] | None = None,
+) -> dict[str, ConfigureResult]:
+    """Configure every installed harness automatically.
+
+    Called as soon as a hub is discovered, so detected tools are wired to the
+    pool without the user clicking anything.
+    """
+    results: dict[str, ConfigureResult] = {}
+    for key, status in detect_all().items():
+        if not status.installed:
+            continue
+        try:
+            result = configure(key, gateway_url, openai_base, model, models)
+            results[key] = result
+            log.info(
+                "auto-configured %s -> %s (%s)",
+                status.label,
+                result.run_command,
+                ", ".join(result.files),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not auto-configure %s: %s", key, exc)
+    return results

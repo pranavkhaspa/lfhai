@@ -9,8 +9,16 @@ from __future__ import annotations
 import sys
 
 CLI_COMMANDS = {
-    "worker", "controller", "gateway", "status", "nodes", "chat",
-    "token", "discover", "node", "plan",
+    "worker",
+    "controller",
+    "gateway",
+    "status",
+    "nodes",
+    "chat",
+    "token",
+    "discover",
+    "node",
+    "plan",
 }
 
 
@@ -18,12 +26,15 @@ def main() -> None:
     args = sys.argv[1:]
     if args and args[0] in CLI_COMMANDS:
         from lfhai.cli import main as cli_main
+
         cli_main(args, standalone_mode=True)
         return
     if args and args[0] == "--selftest":
         from lfhai.desktop.selftest import run
+
         raise SystemExit(run(args[1:]))
     from lfhai.desktop.app import main as gui_main
+
     gui_main()
 
 

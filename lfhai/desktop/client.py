@@ -42,6 +42,13 @@ class HubClient:
     def nodes(self) -> list[dict]:
         return self._get("/api/v1/nodes").json()
 
+    def remove_node(self, node_id: str) -> bool:
+        try:
+            resp = httpx.delete(f"{self.base_url}/api/v1/nodes/{node_id}", timeout=self.timeout)
+            return resp.status_code < 400
+        except Exception:
+            return False
+
     def models(self) -> list[str]:
         try:
             data = self._get("/v1/models").json()
