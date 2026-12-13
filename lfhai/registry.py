@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 
@@ -20,7 +21,9 @@ from lfhai.models import (
     RpcEndpoint,
 )
 
-HEARTBEAT_TIMEOUT = 10.0  # seconds before node is considered offline
+HEARTBEAT_TIMEOUT = float(os.environ.get("LFHAI_HEARTBEAT_TIMEOUT", "30"))
+# seconds before node is considered offline. Phones on a tailnet/relay can miss
+# a beat or two to doze, so allow a generous window (override via env).
 TOKEN_TTL_DEFAULT_SECONDS = 3600.0  # join tokens expire after 1 hour
 
 
