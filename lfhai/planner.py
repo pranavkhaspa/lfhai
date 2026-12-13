@@ -93,6 +93,20 @@ def usable_bytes(node: NodeInfo) -> int:
     return vram_free + int(ram_free * 0.85)
 
 
+def physical_bytes(node: NodeInfo) -> int:
+    """Total RAM+VRAM a node has, not just what is currently free.
+
+    Ollama can deadline/evict and offload between CPU and GPU, so gauging an
+    Ollama model against a node's total physical memory is more accurate than
+    the conservative free-memory estimate used for exclusive RPC lanes.
+    """
+    res = node.resources
+    if res.memory_total_bytes == 0 and not (res.gpu and res.gpu.vram_total_bytes):
+        return LEGACY_NODE_CAPACITY
+    vram = res.gpu.vram_total_bytes if res.gpu else 0
+    return res.memory_total_bytes + vram
+
+
 def rpc_endpoints(node: NodeInfo) -> list[RpcEndpoint]:
     endpoints = node.capabilities.effective_rpc_endpoints()
     return [endpoint for endpoint in endpoints if endpoint.endpoint and endpoint.memory_mb > 0]
@@ -126,13 +140,24 @@ def _gguf_path(node: NodeInfo, model: str) -> str:
 
 
 def _ollama_model(node: NodeInfo, model: str) -> bool:
+    """True only when the node serves this model via Ollama (has an Ollama tag).
+
+    A node that also advertises a 'ollama' backend or preloads Ollama tags must
+    not make its GGUF artifacts look Ollama-served, or pooled GGUF models would
+    be misrouted to a single Ollama node instead of the RPC pool.
+    """
     key = _model_key(model)
-    if any(_model_key(name) == key for name in node.capabilities.models):
-        return not _gguf_path(node, model) or "ollama" in node.capabilities.backends
-    return any(
-        a.backend == "ollama" and _model_key(a.name) == key
+    if any(
+        a.backend == "ollama" and not a.path and _model_key(a.name) == key
         for a in node.capabilities.model_artifacts
-    )
+    ):
+        return True
+    # A listed model with no local GGUF file can only be served by Ollama;
+    # llama.cpp needs a concrete file. Models that do have a GGUF path stay
+    # llamacpp even when the node also happens to run Ollama.
+    if any(_model_key(name) == key for name in node.capabilities.models):
+        return not _gguf_path(node, model)
+    return False
 
 
 def _rank(nodes: list[NodeInfo]) -> list[NodeInfo]:
@@ -157,13 +182,21 @@ def make_plan(
     target_mib = fit_mib(required)
     candidates = [n for n in active if _has_model(n, model)]
 
-    for node in _rank(candidates or active):
-        capacity = rpc_capacity_bytes(node) if rpc_endpoints(node) else usable_bytes(node)
+    # Ollama decides its own GPU/CPU placement and can offload partially, so a
+    # node that serves the model through Ollama must not be rejected by our own
+    # RAM/VRAM estimate. Prefer a real Ollama node, then fall back to the rest.
+    ranked = _rank(candidates or active)
+    ollama_first = [n for n in ranked if _ollama_model(n, model)]
+    ordered = ollama_first + [n for n in ranked if n not in ollama_first]
+
+    for node in ordered:
+        is_ollama = _ollama_model(node, model)
+        capacity = physical_bytes(node) if is_ollama else (
+            rpc_capacity_bytes(node) if rpc_endpoints(node) else usable_bytes(node)
+        )
         if capacity < required:
             continue
-        strategy = (
-            ExecutionStrategy.OLLAMA if _ollama_model(node, model) else ExecutionStrategy.LLAMACPP
-        )
+        strategy = ExecutionStrategy.OLLAMA if is_ollama else ExecutionStrategy.LLAMACPP
         plan = ExecutionPlan(
             strategy=strategy,
             model=model,

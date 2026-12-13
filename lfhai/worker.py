@@ -377,8 +377,11 @@ async def register_with_controller(node_info: NodeInfo) -> bool:
         return False
 
 
-async def send_heartbeat(node_id: str, resources: NodeResources):
-    """Send heartbeat to controller with current metrics."""
+async def send_heartbeat(node_id: str, resources: NodeResources) -> int:
+    """Send heartbeat to controller with current metrics.
+
+    Returns the HTTP status code, or -1 if the request could not be made.
+    """
     import psutil
 
     memory = psutil.virtual_memory()
@@ -412,20 +415,28 @@ async def send_heartbeat(node_id: str, resources: NodeResources):
     hb = Heartbeat(node_id=node_id, metrics=metrics)
     try:
         async with httpx.AsyncClient(timeout=5) as client:
-            await client.post(
+            resp = await client.post(
                 f"{controller_url}/api/v1/nodes/heartbeat",
                 json=hb.model_dump(),
                 headers={"Authorization": f"Bearer {node_secret}"},
             )
+        return resp.status_code
     except Exception as e:
         logger.warning("Heartbeat failed: %s", e)
+        return -1
 
 
-async def heartbeat_loop(node_id: str, resources: NodeResources):
-    """Continuously send heartbeats."""
+async def heartbeat_loop(
+    node_id: str, resources: NodeResources, node_info: NodeInfo | None = None
+):
+    """Continuously send heartbeats, re-registering if the controller forgets us."""
     while True:
         restart_rpc_processes()
-        await send_heartbeat(node_id, resources)
+        status = await send_heartbeat(node_id, resources)
+        if status == 404 and node_info is not None:
+            logger.warning("Controller lost node %s; attempting to re-register", node_id)
+            if await register_with_controller(node_info):
+                logger.info("Re-registered with controller as %s", node_id)
         await asyncio.sleep(heartbeat_interval)
 
 
@@ -893,7 +904,7 @@ def run_worker(
             logger.info("Retrying registration in 5s...")
             await asyncio.sleep(5)
 
-        heartbeat_task = asyncio.create_task(heartbeat_loop(node_id, resources))
+        heartbeat_task = asyncio.create_task(heartbeat_loop(node_id, resources, node_info))
         refresh_task = asyncio.create_task(model_refresh_loop(node_info, discovery))
         try:
             await serve_task

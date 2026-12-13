@@ -192,3 +192,84 @@ def test_requires_rpc_endpoints_for_oversized_model():
 def test_usable_bytes_reserves_system_ram():
     target = node("reserve", free_gib=20)
     assert usable_bytes(target) == int(20 * GIB * 0.85)
+
+
+def test_ollama_model_uses_physical_memory_not_free():
+    """An Ollama model is not rejected just because free RAM looks low.
+
+    Ollama evicts/offloads and manages placement itself, so it should be gauged
+    against the node's total RAM+VRAM, not the conservative free-memory estimate.
+    Regression guard for the "No worker has a GGUF file" chat failure.
+    """
+    artifact = ModelArtifact(name="bonsai-27b", size_bytes=7 * GIB, backend="ollama")
+    n = NodeInfo(
+        node_id="pro",
+        hostname="pro",
+        resources=NodeResources(
+            ip="10.0.0.9",
+            memory_total_bytes=16 * GIB,
+            memory_available_bytes=1 * GIB,
+        ),
+        capabilities=NodeCapabilities(
+            models=[artifact.name],
+            model_artifacts=[artifact],
+            backends=["ollama"],
+        ),
+    )
+
+    placement = make_plan("bonsai-27b", [n])
+
+    assert placement.plan.strategy == ExecutionStrategy.OLLAMA
+    assert placement.plan.coordinator_node_id == "pro"
+
+
+def test_gguf_model_not_misrouted_to_ollama():
+    """A GGUF model on a node that merely has an 'ollama' backend still pools.
+
+    A node can advertise an Ollama backend (and Ollama tags) while also serving
+    a local GGUF file. That must not make the GGUF model look Ollama-served, or
+    an oversized model would skip RPC pooling and be run on one node.
+    """
+    artifact = ModelArtifact(
+        name="qwen35b",
+        size_bytes=30 * GIB,
+        backend="llamacpp",
+        path="/models/qwen35b.gguf",
+    )
+    gpu = NodeInfo(
+        node_id="gpu",
+        hostname="gpu",
+        resources=NodeResources(
+            ip="10.0.0.2",
+            memory_total_bytes=64 * GIB,
+            memory_available_bytes=48 * GIB,
+        ),
+        capabilities=NodeCapabilities(
+            models=[artifact.name],
+            model_artifacts=[artifact],
+            backends=["ollama", "llamacpp", "llamacpp_rpc"],
+            rpc_endpoints=[
+                RpcEndpoint(backend="cuda", endpoint="tcp://gpu:50052", memory_mb=11000)
+            ],
+        ),
+    )
+    helper = NodeInfo(
+        node_id="helper",
+        hostname="helper",
+        resources=NodeResources(
+            ip="10.0.0.3",
+            memory_total_bytes=64 * GIB,
+            memory_available_bytes=48 * GIB,
+        ),
+        capabilities=NodeCapabilities(
+            backends=["llamacpp_rpc"],
+            rpc_endpoints=[
+                RpcEndpoint(backend="cpu", endpoint="tcp://helper:50053", memory_mb=40000)
+            ],
+        ),
+    )
+
+    placement = make_plan("qwen35b", [gpu, helper])
+
+    assert placement.plan.strategy == ExecutionStrategy.RPC_POOL
+    assert placement.plan.coordinator_node_id == "gpu"

@@ -124,7 +124,10 @@ def test_ip_allowed_for_autojoin():
     assert controller_module.ip_allowed_for_autojoin("10.42.0.139") is True
     assert controller_module.ip_allowed_for_autojoin("10.42.0.1") is True
     assert controller_module.ip_allowed_for_autojoin("127.0.0.1") is True
-    assert controller_module.ip_allowed_for_autojoin("192.168.29.5") is False
+    # Home LAN and Tailscale (CGNAT) are trusted auto-join subnets by design.
+    assert controller_module.ip_allowed_for_autojoin("192.168.29.5") is True
+    assert controller_module.ip_allowed_for_autojoin("100.99.209.70") is True
+    assert controller_module.ip_allowed_for_autojoin("8.8.8.8") is False
     assert controller_module.ip_allowed_for_autojoin("") is False
     assert controller_module.ip_allowed_for_autojoin(None) is False
 
@@ -342,3 +345,38 @@ async def test_chat_completions_without_dispatch_secret(client):
         },
     )
     assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_lost_node_row_readmitted_from_trusted_subnet(client):
+    """A worker whose registry row was lost can keep its identity and recover."""
+    creds = await join_node(client)
+    payload = {
+        "node_id": creds["node_id"],
+        "hostname": "test-host",
+        "resources": {"ip": "192.168.1.10", "cores": 4},
+        "capabilities": {"models": ["llama3"], "has_gpu": True},
+    }
+    headers = {"Authorization": f"Bearer {creds['node_secret']}"}
+
+    # Simulate the registry losing the row (DB reset, prune, manual delete).
+    assert await controller_module.registry.remove_node(creds["node_id"]) is True
+
+    trusted = AsyncClient(
+        transport=ASGITransport(app=app, client=("100.64.0.1", 1234)),
+        base_url="http://test",
+    )
+    async with trusted as c:
+        resp = await c.post("/api/v1/nodes/register", json=payload, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json().get("recovered") is True
+
+    # An untrusted source cannot self-admit, even with a matching secret.
+    assert await controller_module.registry.remove_node(creds["node_id"]) is True
+    untrusted = AsyncClient(
+        transport=ASGITransport(app=app, client=("8.8.8.8", 1234)),
+        base_url="http://test",
+    )
+    async with untrusted as c:
+        resp = await c.post("/api/v1/nodes/register", json=payload, headers=headers)
+    assert resp.status_code == 401

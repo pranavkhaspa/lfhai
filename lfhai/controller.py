@@ -196,9 +196,28 @@ async def autojoin_cluster(req: AutoJoinRequest, request: Request) -> JoinRespon
 
 
 @app.post("/api/v1/nodes/register")
-async def register_node(node: NodeInfo, authorization: str | None = Header(default=None)) -> dict:
+async def register_node(
+    node: NodeInfo,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict:
     secret = _bearer_secret(authorization)
     if not await registry.verify_node(node.node_id, secret or ""):
+        existing = await registry.get_node(node.node_id)
+        client_host = request.client.host if request.client else None
+        # A worker keeps its node_id + secret across restarts, but a DB reset or
+        # prune can delete its row. Re-admit it (same identity) from the trusted
+        # hub/tailnet subnets instead of stranding the lane on 401/404 forever.
+        if existing is None and secret and ip_allowed_for_autojoin(client_host):
+            await registry.register(node)
+            await registry.set_node_secret(node.node_id, secret)
+            _node_secrets[node.node_id] = secret
+            logger.warning(
+                "Re-admitted node with lost registry row from trusted subnet %s: %s",
+                client_host,
+                node.node_id,
+            )
+            return {"status": "ok", "node_id": node.node_id, "recovered": True}
         raise HTTPException(status_code=401, detail=f"Not authorized. {JOIN_GUIDANCE}")
     if secret:
         _node_secrets[node.node_id] = secret

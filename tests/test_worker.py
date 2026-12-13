@@ -13,7 +13,7 @@ from lfhai.worker import app
 class FakeOllamaClient:
     """Minimal stand-in for OllamaClient used by the worker endpoints."""
 
-    async def generate(self, model, messages, temperature=0.7):
+    async def generate(self, model, messages, temperature=0.7, num_ctx=4096, **kwargs):
         return {"message": {"role": "assistant", "content": f"fake reply to {model}"}}
 
     async def _stream_chat(self, payload):
