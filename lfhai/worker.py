@@ -43,6 +43,12 @@ heartbeat_interval: float = 3.0
 ollama_url: str = "http://localhost:11434"
 ollama_client: OllamaClient | None = None
 
+# Cap the context window we ask Ollama to allocate. Many community Modelfiles
+# bake a huge num_ctx (e.g. 262144) which forces a giant KV cache onto CPU and
+# makes every reply take minutes. A sane cap keeps the model GPU-resident.
+ollama_num_ctx: int = int(os.environ.get("LFHAI_OLLAMA_NUM_CTX", "8192"))
+ollama_keep_alive: str = os.environ.get("LFHAI_OLLAMA_KEEP_ALIVE", "30m")
+
 llamacpp_server_bin: str = "llama-server"
 llamacpp_rpc_bin: str = "ggml-rpc-server"
 model_dir: str = ""
@@ -423,6 +429,32 @@ async def heartbeat_loop(node_id: str, resources: NodeResources):
         await asyncio.sleep(heartbeat_interval)
 
 
+async def model_refresh_loop(node_info: NodeInfo, discovery=None, interval: float = 20.0):
+    """Re-inventory models periodically and re-register when the set changes.
+
+    This heals boot-time races (a worker that starts before Ollama is ready
+    would otherwise advertise only its local GGUF files forever).
+    """
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            artifacts = await discover_model_artifacts()
+            names = [a.name for a in artifacts]
+            if set(names) != set(node_info.capabilities.models):
+                node_info.capabilities.models = names
+                node_info.capabilities.model_artifacts = artifacts
+                if discovery is not None:
+                    discovery.beacon.model_names = names
+                ok = await register_with_controller(node_info)
+                logger.info(
+                    "Model inventory refreshed (%d models, registered=%s): %s",
+                    len(names), ok, names,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Model refresh failed: %s", exc)
+
+
+
 def _model_matches(left: str, right: str) -> bool:
     def key(value: str) -> str:
         return value.strip().lower().removesuffix(".gguf").split(":", 1)[0]
@@ -633,6 +665,7 @@ async def execute_task(task: dict, request: Request):
     model = task.get("model", "llama3")
     messages = task.get("messages", [])
     temperature = task.get("temperature", 0.7)
+    max_tokens = task.get("max_tokens", 2048)
     stream = task.get("stream", False)
 
     if not ollama_client:
@@ -649,7 +682,12 @@ async def execute_task(task: dict, request: Request):
                         "model": model,
                         "messages": messages,
                         "stream": True,
-                        "options": {"temperature": temperature},
+                        "keep_alive": ollama_keep_alive,
+                        "options": {
+                            "temperature": temperature,
+                            "num_ctx": ollama_num_ctx,
+                            "num_predict": max_tokens,
+                        },
                     }):
                         delta = (chunk.get("message") or {}).get("content", "")
                         if not delta:
@@ -680,6 +718,9 @@ async def execute_task(task: dict, request: Request):
                 model=model,
                 messages=messages,
                 temperature=temperature,
+                num_ctx=ollama_num_ctx,
+                max_tokens=max_tokens,
+                keep_alive=ollama_keep_alive,
             )
             return result
     except Exception as e:
@@ -701,7 +742,7 @@ async def health() -> dict:
 
 
 def run_worker(
-    ctrl_url: str = "http://localhost:8001",
+    ctrl_url: str | None = None,
     worker_port: int = 8002,
     ollama: str = "http://localhost:11434",
     credentials: str | None = None,
@@ -731,11 +772,11 @@ def run_worker(
 
     import psutil
 
+    from lfhai.config import DEFAULT_CONTROLLER_URL
     from lfhai.credentials import load_credentials
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 
-    controller_url = ctrl_url
     ollama_url = ollama
     ollama_client = OllamaClient(base_url=ollama)
     llamacpp_server_bin = server_binary
@@ -769,6 +810,9 @@ def run_worker(
     if creds:
         node_id = creds["node_id"]
         node_secret = creds["node_secret"]
+        if not ctrl_url:
+            ctrl_url = creds.get("controller") or DEFAULT_CONTROLLER_URL
+            logger.info("Using controller from credentials: %s", ctrl_url)
         logger.info("Using node identity: %s", node_id)
     else:
         node_id = ""
@@ -776,6 +820,7 @@ def run_worker(
         logger.warning(
             "No credentials found. Run: lfh node join <token> (token from: lfh token create)"
         )
+    controller_url = ctrl_url or DEFAULT_CONTROLLER_URL
 
     async def _amain() -> None:
         resources = _get_system_resources()
@@ -847,10 +892,12 @@ def run_worker(
             await asyncio.sleep(5)
 
         heartbeat_task = asyncio.create_task(heartbeat_loop(node_id, resources))
+        refresh_task = asyncio.create_task(model_refresh_loop(node_info, discovery))
         try:
             await serve_task
         finally:
             heartbeat_task.cancel()
+            refresh_task.cancel()
             discovery.stop()
             for process in _rpc_processes.values():
                 if process.poll() is None:

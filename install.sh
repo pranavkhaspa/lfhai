@@ -18,6 +18,7 @@
 set -euo pipefail
 
 CONTROLLER_URL="http://localhost:8001"
+CONTROLLER_URL_SET=0
 WORKER_PORT=8002
 OLLAMA_URL="http://localhost:11434"
 RPC_ENABLED=0
@@ -42,7 +43,7 @@ LFHAI_WHEEL_URL="${LFHAI_WHEEL_URL:-https://github.com/pranavkhaspa/lfhai/releas
 # Parse args
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --controller-url) CONTROLLER_URL="$2"; shift 2 ;;
+        --controller-url) CONTROLLER_URL="$2"; CONTROLLER_URL_SET=1; shift 2 ;;
         --port) WORKER_PORT="$2"; shift 2 ;;
         --ollama-url) OLLAMA_URL="$2"; shift 2 ;;
         --join-token) JOIN_TOKEN="$2"; shift 2 ;;
@@ -63,6 +64,18 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
 done
+
+# If the operator gave us a join token but no explicit controller URL, derive
+# the controller address from the token (HOST:PORT:SECRET). This keeps a
+# worker on a separate machine from silently targeting its own localhost.
+if [[ "$CONTROLLER_URL_SET" -eq 0 && -n "$JOIN_TOKEN" ]]; then
+    TOKEN_HOST="${JOIN_TOKEN%%:*}"
+    TOKEN_REST="${JOIN_TOKEN#*:}"
+    TOKEN_PORT="${TOKEN_REST%%:*}"
+    if [[ -n "$TOKEN_HOST" && -n "$TOKEN_PORT" && "$TOKEN_HOST" != "$JOIN_TOKEN" ]]; then
+        CONTROLLER_URL="http://$TOKEN_HOST:$TOKEN_PORT"
+    fi
+fi
 
 WORKER_EXTRA_ARGS="--llamacpp-bin $LLAMACPP_BIN --rpc-bin $RPC_BIN --rpc-bind $RPC_BIND"
 if [[ "$RPC_ENABLED" -eq 1 ]]; then

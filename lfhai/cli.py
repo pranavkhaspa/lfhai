@@ -11,7 +11,9 @@ import httpx
 
 
 def _default_db_path() -> str:
-    return "lfhai.db"
+    from lfhai.config import controller_db_path
+
+    return controller_db_path()
 
 
 @click.group()
@@ -209,7 +211,8 @@ def worker():
 
 
 @worker.command("start")
-@click.option("--controller-url", "-c", default="http://localhost:8001", help="Controller URL")
+@click.option("--controller-url", "-c", default=None,
+              help="Controller URL (default: from join credentials, then localhost:8001)")
 @click.option("--port", "-p", default=8002, help="Worker HTTP port")
 @click.option("--ollama-url", "-o", default="http://localhost:11434", help="Ollama API URL")
 @click.option("--credentials", "-cr", default=None, help="Credential file path")
@@ -295,12 +298,12 @@ def worker_status(url):
 
 
 @main.command()
-@click.option("--db", default="lfhai.db", show_default=True, help="Controller database file")
+@click.option("--db", default=None, help="Controller DB (default: ~/.lfhai/controller.db)")
 @click.pass_context
 def controller_cmd(ctx, db):
     """Start the controller."""
     from lfhai.controller import run_controller
-    run_controller(db_path=db)
+    run_controller(db_path=db or _default_db_path())
 
 
 @main.command()
@@ -317,30 +320,69 @@ def node():
     pass
 
 
+def _default_gateway() -> str:
+    """Return the Linux default-route gateway IPv4 address, if any."""
+    try:
+        with open("/proc/net/route") as fh:
+            for line in fh.readlines()[1:]:
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == "00000000":
+                    raw = fields[2]
+                    if len(raw) == 8:
+                        return ".".join(
+                            str(int(raw[i : i + 2], 16)) for i in (6, 4, 2, 0)
+                        )
+    except OSError:
+        pass
+    return ""
+
+
+def _auto_controller_candidates() -> list[str]:
+    """Controller URLs to try for tokenless auto-join, best first."""
+    hosts: list[str] = []
+    gateway = _default_gateway()
+    if gateway:
+        hosts.append(gateway)
+    for host in ("10.42.0.1", "127.0.0.1", "localhost"):
+        if host not in hosts:
+            hosts.append(host)
+    return [f"http://{host}:8001" for host in hosts]
+
+
+def _normalize_controller(value: str) -> str:
+    """Turn '10.42.0.1', 'host:8001' or 'http://host' into a base URL."""
+    from urllib.parse import urlparse
+
+    raw = value.strip().rstrip("/")
+    if not raw.startswith("http://") and not raw.startswith("https://"):
+        raw = "http://" + raw
+    parsed = urlparse(raw)
+    if not parsed.hostname:
+        return raw
+    if parsed.port is None:
+        return f"{parsed.scheme}://{parsed.hostname}:8001"
+    return raw
+
+
 @node.command("join")
-@click.argument("token")
+@click.argument("token", required=False)
+@click.option("--auto", is_flag=True, help="Auto-join from the hub network (no token)")
+@click.option("--controller", "-c", default=None, help="Controller URL for --auto")
 @click.option("--credentials", "-cr", default=None, help="Credential file path")
 @click.option("--ollama-url", "-o", default="http://localhost:11434", help="Ollama API URL")
-def node_join(token, credentials, ollama_url):
-    """Join this machine to a cluster using a join token.
+def node_join(token, auto, controller, credentials, ollama_url):
+    """Join this machine to a cluster using a token, or --auto from the hub AP.
 
-    The token carries the controller address and secret, so no IP finding is
-    needed. Generate a token on the controller machine with: lfh token create
+    A token (HOST:PORT:SECRET) carries the controller address and secret. With
+    --auto, this machine self-registers when it is on the hub's trusted Wi-Fi
+    network (e.g. the "lfhai" access point), so no token is needed.
     """
+    from lfhai.credentials import save_credentials
     from lfhai.models import NodeCapabilities, NodeInfo
     from lfhai.worker import _get_system_resources
 
-    host, port, secret = _parse_join_token(token)
-    if not host:
-        click.echo("Invalid token. Expected format: HOST:PORT:SECRET", err=True)
-        sys.exit(1)
-
-    controller = f"http://{host}:{port}"
-
-    # Detect hardware; models are re-detected by the worker on start.
     resources = _get_system_resources()
     models = _detect_models_sync(ollama_url)
-
     capabilities = NodeCapabilities(
         models=models,
         has_gpu=resources.gpu is not None,
@@ -351,39 +393,80 @@ def node_join(token, credentials, ollama_url):
         capabilities=capabilities,
     )
 
-    payload = {"token": secret, "node": node.model_dump()}
-    try:
-        with httpx.Client(timeout=15) as client:
-            resp = client.post(f"{controller}/api/v1/nodes/join", json=payload)
-            if resp.status_code != 200:
-                click.echo(
-                    f"Join failed ({resp.status_code}): "
-                    f"{resp.json().get('detail', resp.text)}",
-                    err=True,
+    if auto or not token:
+        candidates = (
+            [_normalize_controller(controller)]
+            if controller
+            else _auto_controller_candidates()
+        )
+        payload = {"node": node.model_dump(), "client_version": "cli-0.1.7"}
+        data = None
+        controller_url = ""
+        errors: list[str] = []
+        for base in candidates:
+            try:
+                with httpx.Client(timeout=6) as client:
+                    resp = client.post(f"{base}/api/v1/nodes/autojoin", json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    controller_url = base
+                    break
+                errors.append(f"{base} -> {resp.status_code} {resp.text[:160]}")
+            except httpx.HTTPError as e:
+                errors.append(f"{base} -> {e}")
+        if data is None:
+            click.echo("Auto-join failed from this network.", err=True)
+            for line in errors:
+                click.echo(f"  {line}", err=True)
+            click.echo(
+                "Connect to the hub's 'lfhai' Wi-Fi, or pass --controller URL.",
+                err=True,
+            )
+            sys.exit(1)
+    else:
+        host, port, secret = _parse_join_token(token)
+        if not host:
+            click.echo("Invalid token. Expected format: HOST:PORT:SECRET", err=True)
+            sys.exit(1)
+        controller_url = f"http://{host}:{port}"
+        payload = {"token": secret, "node": node.model_dump()}
+        try:
+            with httpx.Client(timeout=15) as client:
+                resp = client.post(
+                    f"{controller_url}/api/v1/nodes/join", json=payload
                 )
-                sys.exit(1)
-            data = resp.json()
-    except httpx.HTTPError as e:
-        click.echo(f"Could not reach controller at {controller}: {e}", err=True)
-        sys.exit(1)
+                if resp.status_code != 200:
+                    click.echo(
+                        f"Join failed ({resp.status_code}): "
+                        f"{resp.json().get('detail', resp.text)}",
+                        err=True,
+                    )
+                    sys.exit(1)
+                data = resp.json()
+        except httpx.HTTPError as e:
+            click.echo(
+                f"Could not reach controller at {controller_url}: {e}", err=True
+            )
+            sys.exit(1)
 
-    from lfhai.credentials import save_credentials
     creds_path = Path(credentials) if credentials else None
-    path = save_credentials(controller, data["node_id"], data["node_secret"], creds_path)
+    path = save_credentials(
+        controller_url, data["node_id"], data["node_secret"], creds_path
+    )
     click.echo(click.style("Joined cluster.", fg="green"))
     click.echo(f"  Node ID:     {data['node_id']}")
-    click.echo(f"  Controller:  {controller}")
+    click.echo(f"  Controller:  {controller_url}")
     click.echo(f"  Credentials: {path}")
     click.echo("Start the worker with: lfh worker start")
 
 
 @main.group()
-@click.option("--db", default="lfhai.db", show_default=True, help="Controller database file")
+@click.option("--db", default=None, help="Controller DB (default: ~/.lfhai/controller.db)")
 @click.pass_context
 def token(ctx, db):
     """Manage cluster join tokens (run on the controller machine)."""
     ctx.ensure_object(dict)
-    ctx.obj["db"] = db
+    ctx.obj["db"] = db or _default_db_path()
 
 
 @token.command("create")

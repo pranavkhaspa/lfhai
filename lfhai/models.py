@@ -195,6 +195,12 @@ class JoinRequest(BaseModel):
     node: NodeInfo = Field(default_factory=NodeInfo)
 
 
+class AutoJoinRequest(BaseModel):
+    """Worker asks to join without a typed token from a trusted (hub) subnet."""
+    node: NodeInfo = Field(default_factory=NodeInfo)
+    client_version: str = ""
+
+
 class JoinResponse(BaseModel):
     status: str = "ok"
     node_id: str = ""

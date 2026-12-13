@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from lfhai.models import (
+    AutoJoinRequest,
     ExecutionPlan,
     Heartbeat,
     JoinRequest,
@@ -40,6 +43,39 @@ JOIN_GUIDANCE = "Run: lfh node join <token> (get a token with: lfh token create)
 # controller restart needs no persisted plaintext. Used to authenticate
 # controller -> worker task dispatch.
 _node_secrets: dict[str, str] = {}
+
+# Source subnets allowed to auto-join without a token. On the UNO Q hub the
+# The Wi-Fi AP hands out 10.42.0.0/24 and the WPA2 password is the trust
+# boundary. 100.64.0.0/10 is Tailscale's CGNAT range: devices already
+# authenticated to the tailnet can auto-join without a token. RFC1918 LAN
+# ranges (10/8, 172.16/12, 192.168/16) are also trusted so a phone on the home
+# Wi-Fi can discover and join the hub without typing an address. Override with
+# LFHAI_AUTOJOIN_CIDRS="10.42.0.0/24,192.168.1.0/24".
+AUTOJOIN_CIDRS: tuple[str, ...] = tuple(
+    cidr.strip()
+    for cidr in os.environ.get(
+        "LFHAI_AUTOJOIN_CIDRS",
+        "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.1/32,::1/128",
+    ).split(",")
+    if cidr.strip()
+)
+
+
+def ip_allowed_for_autojoin(host: str | None) -> bool:
+    """True if a client address falls inside a trusted auto-join subnet."""
+    if not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    for cidr in AUTOJOIN_CIDRS:
+        try:
+            if address in ipaddress.ip_network(cidr, strict=False):
+                return True
+        except ValueError:
+            logger.warning("Ignoring invalid auto-join CIDR: %s", cidr)
+    return False
 
 
 def _bearer_secret(authorization: str | None) -> str | None:
@@ -93,6 +129,34 @@ app = FastAPI(title="lfhai Controller", version="0.1.0", lifespan=lifespan)
 
 # --- Node Management ---
 
+async def _admit_node(node_info: NodeInfo, reuse_existing: bool = False) -> JoinResponse:
+    """Register a node, mint its secret, and leave it PENDING until heartbeat.
+
+    When reuse_existing is set (auto-join), a node that matches on hostname and
+    IP reuses its node_id instead of creating a duplicate. This keeps re-pairs
+    idempotent when the app restarts or its credentials are lost.
+    """
+    node_id = f"worker-{node_info.hostname or 'node'}-{secrets.token_urlsafe(4)}"
+    if reuse_existing and node_info.hostname and node_info.resources.ip:
+        for existing in await registry.list_nodes(include_offline=True):
+            if (
+                existing.hostname == node_info.hostname
+                and existing.resources.ip == node_info.resources.ip
+            ):
+                node_id = existing.node_id
+                break
+    node = node_info.model_copy(update={"node_id": node_id})
+    registered = await registry.register(node)
+
+    node_secret = secrets.token_urlsafe(24)
+    await registry.set_node_secret(registered.node_id, node_secret)
+    _node_secrets[registered.node_id] = node_secret
+    # Joined nodes are placeholders until the worker registers/heartbeats;
+    # keep them out of routing in the meantime.
+    await registry.set_node_status(registered.node_id, NodeStatus.PENDING.value)
+    return JoinResponse(node_id=registered.node_id, node_secret=node_secret)
+
+
 @app.post("/api/v1/nodes/join")
 async def join_cluster(req: JoinRequest) -> JoinResponse:
     """Admit a new node using a controller-issued join token.
@@ -106,20 +170,28 @@ async def join_cluster(req: JoinRequest) -> JoinResponse:
             status_code=401, detail=f"Invalid, expired, or used join token. {JOIN_GUIDANCE}"
         )
 
-    node_id = f"worker-{req.node.hostname or 'node'}-{secrets.token_urlsafe(4)}"
-    node = req.node.model_copy(update={"node_id": node_id})
-    registered = await registry.register(node)
+    result = await _admit_node(req.node)
+    await registry.mark_join_token_used(token_id, result.node_id, req.node.hostname)
+    logger.info("Node joined cluster: %s (%s)", req.node.hostname, result.node_id)
+    return result
 
-    node_secret = secrets.token_urlsafe(24)
-    await registry.set_node_secret(registered.node_id, node_secret)
-    await registry.mark_join_token_used(token_id, registered.node_id, registered.hostname)
-    _node_secrets[registered.node_id] = node_secret
-    # Joined nodes are placeholders until the worker registers/heartbeats;
-    # keep them out of routing in the meantime.
-    await registry.set_node_status(registered.node_id, NodeStatus.PENDING.value)
 
-    logger.info("Node joined cluster: %s (%s)", registered.hostname, registered.node_id)
-    return JoinResponse(node_id=registered.node_id, node_secret=node_secret)
+@app.post("/api/v1/nodes/autojoin")
+async def autojoin_cluster(req: AutoJoinRequest, request: Request) -> JoinResponse:
+    """Admit a node without a token when it comes from a trusted subnet.
+
+    Intended for devices already on the hub's Wi-Fi AP, where possession of the
+    network (WPA2 password) is the trust boundary. Requests from any other
+    source are rejected and must use the token flow.
+    """
+    client_host = request.client.host if request.client else None
+    if not ip_allowed_for_autojoin(client_host):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Auto-join is only allowed from the hub network. {JOIN_GUIDANCE}",
+        )
+    logger.info("Auto-joining node from trusted subnet %s: %s", client_host, req.node.hostname)
+    return await _admit_node(req.node, reuse_existing=True)
 
 
 @app.post("/api/v1/nodes/register")
@@ -329,6 +401,39 @@ async def health() -> dict:
     return {"status": "ok", "component": "controller"}
 
 
+@app.get("/api/v1/hub")
+async def hub_status() -> dict:
+    """Live stats for the machine acting as the hub (the controller host).
+
+    The UNO Q / hub is not a worker, so it never appears in /api/v1/nodes.
+    This exposes its CPU/RAM/disk so apps can show hub telemetry directly.
+    """
+    import platform as _platform
+
+    import psutil
+
+    memory = psutil.virtual_memory()
+    load = None
+    if hasattr(os, "getloadavg"):
+        try:
+            load = list(os.getloadavg())
+        except OSError:
+            load = None
+    return {
+        "hostname": _platform.node(),
+        "platform": _platform.platform(),
+        "machine": _platform.machine(),
+        "cores": psutil.cpu_count() or 1,
+        "cpu_usage_pct": psutil.cpu_percent(interval=0.1),
+        "memory_total_bytes": memory.total,
+        "memory_used_bytes": memory.used,
+        "memory_available_bytes": memory.available,
+        "disk_free_bytes": psutil.disk_usage("/").free,
+        "load_avg": load,
+        "autojoin_cidrs": list(AUTOJOIN_CIDRS),
+    }
+
+
 @app.get("/api/v1/tasks/{task_id}")
 async def get_task(task_id: str) -> dict:
     task = await task_store.get_task(task_id)
@@ -337,8 +442,12 @@ async def get_task(task_id: str) -> dict:
     return task
 
 
-def run_controller(host: str = "0.0.0.0", port: int = 8001, db_path: str = "lfhai.db"):
+def run_controller(host: str = "0.0.0.0", port: int = 8001, db_path: str | None = None):
     global controller_db_path
+    if db_path is None:
+        from lfhai.config import controller_db_path as _default_db_path
+
+        db_path = _default_db_path()
     controller_db_path = db_path
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
     logger.info("Starting controller on %s:%d", host, port)

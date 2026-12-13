@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=lfhai node
+Comment=Join the lfhai compute pool and connect agentic harnesses
+Exec=lfhai-desktop
+Terminal=false
+Categories=Development;Utility;
+Keywords=lfhai;ai;cluster;llm;

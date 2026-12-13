@@ -83,6 +83,53 @@ async def test_join_with_invalid_token(client):
 
 
 @pytest.mark.asyncio
+async def test_autojoin_from_trusted_subnet(client):
+    resp = await client.post(
+        "/api/v1/nodes/autojoin",
+        json={
+            "node": {"hostname": "phone", "capabilities": {"backends": ["llamacpp_rpc"]}},
+            "client_version": "test",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    creds = resp.json()
+    assert creds["node_id"].startswith("worker-phone-")
+    assert creds["node_secret"]
+
+    resp = await client.post(
+        "/api/v1/nodes/heartbeat",
+        json={"node_id": creds["node_id"], "metrics": {"cpu_usage_pct": 1.0}},
+        headers={"Authorization": f"Bearer {creds['node_secret']}"},
+    )
+    assert resp.status_code == 200
+
+    nodes = (await client.get("/api/v1/nodes")).json()
+    node = next(n for n in nodes if n["node_id"] == creds["node_id"])
+    assert node["status"] == "online"
+
+
+@pytest.mark.asyncio
+async def test_autojoin_is_idempotent(client):
+    payload = {"node": {"hostname": "phone", "resources": {"ip": "10.42.0.139"}}}
+    first = (await client.post("/api/v1/nodes/autojoin", json=payload)).json()
+    second = (await client.post("/api/v1/nodes/autojoin", json=payload)).json()
+    assert first["node_id"] == second["node_id"]
+
+    nodes = (await client.get("/api/v1/nodes")).json()
+    matches = [n for n in nodes if n["node_id"] == first["node_id"]]
+    assert len(matches) == 1
+
+
+def test_ip_allowed_for_autojoin():
+    assert controller_module.ip_allowed_for_autojoin("10.42.0.139") is True
+    assert controller_module.ip_allowed_for_autojoin("10.42.0.1") is True
+    assert controller_module.ip_allowed_for_autojoin("127.0.0.1") is True
+    assert controller_module.ip_allowed_for_autojoin("192.168.29.5") is False
+    assert controller_module.ip_allowed_for_autojoin("") is False
+    assert controller_module.ip_allowed_for_autojoin(None) is False
+
+
+@pytest.mark.asyncio
 async def test_join_token_is_single_use(client):
     token_id, token_secret, _ = await controller_module.registry.create_join_token()
     node = {"hostname": "node-a"}

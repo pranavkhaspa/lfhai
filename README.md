@@ -236,6 +236,7 @@ ruff format lfhai/ tests/
 lfhai/
 ├── lfhai/
 │   ├── __init__.py         # Package init
+│   ├── config.py           # Stable paths + env-overridable defaults
 │   ├── models.py           # Shared data models (Pydantic)
 │   ├── controller.py       # Cluster controller + HTTP API
 │   ├── worker.py           # Worker daemon + Ollama proxy
@@ -340,6 +341,28 @@ $env:TAILSCALE_AUTHKEY = "tskey-..."
 Allow TCP `8000`, `8001`, `8002`, `50052`, and `50053` between Tailscale peers.
 The controller URL printed by `lfh token create` should use the controller's
 tailnet IP.
+
+### UNO Q as the hub (controller + gateway)
+
+The UNO Q is a low-power, always-on Debian board, so it makes a good **hub**:
+it runs the controller and gateway, while phones and PCs join as workers.
+
+```bash
+# On the UNO Q (repo checkout or a released wheel):
+bash packaging/uno-q/hub.sh setup          # installs into ~/.lfhai/venv
+bash packaging/uno-q/hub.sh start          # controller :8001 + gateway :8000
+bash packaging/uno-q/hub.sh status
+bash packaging/uno-q/hub.sh token --via lan        # LAN join command
+bash packaging/uno-q/hub.sh token --via tailscale  # tailnet join command
+```
+
+The printed `lfh node join HOST:8001:SECRET` command is all a worker needs;
+`install.sh` derives the controller URL from that token, so a worker never
+falls back to its own `localhost`. Run `hub.sh url` to see the LAN and
+Tailscale base URLs. The hub keeps its database at `~/.lfhai/controller.db`, so
+`lfh token create` and the controller always share the same registry regardless
+of the working directory. Boot persistence can use the same commands in a
+systemd unit; run them via `nohup` (as `hub.sh` does) if `sudo` is unavailable.
 
 ### UNO Q Wi-Fi and worker setup
 

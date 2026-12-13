@@ -51,20 +51,28 @@ class OllamaClient:
         messages: list[dict],
         temperature: float = 0.7,
         stream: bool = False,
+        num_ctx: int | None = None,
+        max_tokens: int | None = None,
+        keep_alive: str | None = None,
     ) -> dict:
         """Send a chat completion request to Ollama.
 
         When stream=False, returns the full response as a dict.
         When stream=True, returns an async generator of response chunks.
         """
+        options = {"temperature": temperature}
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
         payload = {
             "model": model,
             "messages": messages,
             "stream": stream,
-            "options": {
-                "temperature": temperature,
-            },
+            "options": options,
         }
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
 
         if stream:
             return self._stream_chat(payload)
