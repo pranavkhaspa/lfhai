@@ -824,6 +824,8 @@ def run_worker(
 
     async def _amain() -> None:
         resources = _get_system_resources()
+        if rpc_cpu and not rpc_gpu and resources.gpu is not None:
+            resources = resources.model_copy(update={"gpu": None})
         if advertise_ip:
             resources = resources.model_copy(update={"ip": advertise_ip})
         artifacts = await discover_model_artifacts()
