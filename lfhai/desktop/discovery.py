@@ -64,6 +64,55 @@ def local_ipv4() -> str:
         sock.close()
 
 
+def _is_tailnet_ip(ip: str) -> bool:
+    """True for a CGNAT-range Tailscale address (100.64.0.0/10)."""
+    try:
+        a, b = (int(p) for p in ip.split(".")[:2])
+    except Exception:
+        return False
+    return a == 100 and 64 <= b <= 127
+
+
+def tailscale_ipv4() -> str | None:
+    """This machine's Tailscale IPv4 (100.64.0.0/10), if it is on a tailnet."""
+    exe = shutil.which("tailscale") or shutil.which("tailscale.exe")
+    if exe:
+        try:
+            out = subprocess.run(
+                [exe, "ip", "-4"], capture_output=True, text=True, timeout=4,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for line in out.stdout.splitlines():
+                ip = line.strip()
+                if _is_tailnet_ip(ip):
+                    return ip
+        except Exception:
+            pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if _is_tailnet_ip(ip):
+                return ip
+    except Exception:
+        pass
+    return None
+
+
+def advertise_ipv4(controller_url: str = "") -> str:
+    """Pick the address to advertise so ``controller_url``'s host can reach us.
+
+    If we're joining over the tailnet (controller host is a 100.x address), and
+    this machine has a Tailscale IP, advertise that; otherwise advertise the LAN
+    IPv4. This lets contributors sit behind NAT/hotspots and still be dialed by
+    the hub over the mesh.
+    """
+    host = controller_url.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
+    if _is_tailnet_ip(host):
+        return tailscale_ipv4() or local_ipv4()
+    return local_ipv4()
+
+
+
 def _probe(host: str, port: int = CONTROLLER_PORT, timeout: float = PROBE_TIMEOUT) -> str | None:
     """Return the base URL if ``host:port`` answers like an lfhai controller."""
     if not host:

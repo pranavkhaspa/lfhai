@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from lfhai.config import lfhai_home
 from lfhai.credentials import load_credentials, save_credentials
 from lfhai.desktop.client import HubClient, HubError
-from lfhai.desktop.discovery import local_ipv4
+from lfhai.desktop.discovery import advertise_ipv4, local_ipv4
 from lfhai.models import NodeCapabilities, NodeInfo
 
 CREDENTIALS_NAME = "desktop-credentials.json"
@@ -128,7 +128,7 @@ class Contribution:
         self.last_error = ""
         creds = self._join(cfg)
         self.node_id = creds["node_id"]
-        advert = cfg.advertise_ip or local_ipv4()
+        advert = cfg.advertise_ip or advertise_ipv4(cfg.controller_url)
 
         env = dict(os.environ)
         env.update(cfg.extra_env)
