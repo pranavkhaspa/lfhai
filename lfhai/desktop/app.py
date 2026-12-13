@@ -299,6 +299,15 @@ class App(tk.Tk):
         self.advertise.pack(side="left", padx=6)
         ttk.Label(adv2, text="(auto: tailnet/LAN)", style="Muted.TLabel").pack(side="left")
 
+        adv3 = ttk.Frame(self.adv_frame)
+        adv3.pack(fill="x", pady=(10, 0))
+        ttk.Label(adv3, text="Ollama URL (blank = local):", style="Muted.TLabel").pack(side="left")
+        self.ollama_url = ttk.Entry(adv3, width=34)
+        self.ollama_url.pack(side="left", padx=6)
+        saved_url = str(self.settings.get("ollama_url") or "")
+        if saved_url and saved_url != "http://localhost:11434":
+            self.ollama_url.insert(0, saved_url)
+
         self.adv_visible = False
 
     def _build_chat(self) -> None:
@@ -397,6 +406,8 @@ class App(tk.Tk):
     # ---------------------------------------------------------------- settings
     def _save_settings(self) -> None:
         self.settings["auto_contribute"] = bool(self.auto_var.get())
+        if hasattr(self, "ollama_url"):
+            self.settings["ollama_url"] = self.ollama_url.get().strip()
         _save_json(self.settings_path, self.settings)
 
     def _save_chat(self) -> None:
@@ -669,6 +680,13 @@ class App(tk.Tk):
         cfg.advertise_ip = (
             (self.advertise.get().strip() or None) if hasattr(self, "advertise") else None
         )
+        url = (self.ollama_url.get().strip() if hasattr(self, "ollama_url") else "") or (
+            "http://localhost:11434"
+        )
+        cfg.ollama_url = url
+        if url != "http://localhost:11434" and self.settings.get("ollama_url") != url:
+            self.settings["ollama_url"] = url
+            _save_json(self.settings_path, self.settings)
         return cfg
 
     def toggle_contribution(self) -> None:
@@ -697,7 +715,7 @@ class App(tk.Tk):
 
     def _contribution_worker(self, cfg: ContributionConfig) -> None:
         try:
-            ensure_ollama()
+            ensure_ollama(cfg.ollama_url)
             self.contribution.start(cfg)
             ok = wait_until_online(cfg.controller_url, self.contribution.node_id, timeout=40)
             self.q.put(("contrib", ("online" if ok else "starting", self.contribution.node_id)))
@@ -725,7 +743,9 @@ class App(tk.Tk):
     def _refresh_chat_models(self) -> None:
         values = list(self.models)
         if not values:
-            values = ["lfhai-default"]
+            self.chat_model.configure(values=[])
+            self.chat_model.set("(no runnable models)")
+            return
         current = self.chat_model.get()
         self.chat_model.configure(values=values)
         desired = current or self._chat_model_saved or values[0]
@@ -771,6 +791,18 @@ class App(tk.Tk):
             return
         if not self.discovery:
             self.chat_status.configure(text="no hub connected — RESCAN")
+            return
+        if not self.models:
+            self.chat_status.configure(text="no models available")
+            self.chat_view.configure(state="normal")
+            self.chat_view.insert(
+                "end",
+                "No runnable models in the pool. Start a worker that serves a model "
+                "(or pull one into Ollama), then RESCAN.\n\n",
+                "error",
+            )
+            self.chat_view.see("end")
+            self.chat_view.configure(state="disabled")
             return
         self.chat_input.delete("1.0", "end")
         self.chat_messages.append({"role": "user", "content": text})

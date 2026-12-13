@@ -32,14 +32,15 @@ app = FastAPI(title="lfhai Gateway", version="0.1.0", lifespan=lifespan)
 _model_cache: dict = {"models": [], "ts": 0.0}
 
 
-def _pool_models(ttl: float = 20.0) -> list[str]:
+async def _pool_models(ttl: float = 20.0) -> list[str]:
     """Return the model ids the pool currently serves (cached)."""
     now = time.monotonic()
     if _model_cache["models"] and now - _model_cache["ts"] < ttl:
         return _model_cache["models"]
     models: list[str] = []
     try:
-        resp = httpx.get(f"{controller_url}/v1/models", timeout=4.0).json()
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = (await client.get(f"{controller_url}/v1/models")).json()
         items = resp.get("data", resp) if isinstance(resp, dict) else resp
         for item in items or []:
             if isinstance(item, dict):
@@ -56,7 +57,7 @@ def _pool_models(ttl: float = 20.0) -> list[str]:
     return _model_cache["models"]
 
 
-def _resolve_model(requested: str | None) -> str:
+async def _resolve_model(requested: str | None) -> str:
     """Map any harness-supplied model id onto a model the pool can serve.
 
     Harnesses use a stable alias (``lfhai-default``) and rely on the gateway to
@@ -66,7 +67,15 @@ def _resolve_model(requested: str | None) -> str:
       3. first model matching one of LFHAI_MODEL_PREFER (comma list of substrings)
       4. the pool's first model
     """
-    models = _pool_models()
+    models = await _pool_models()
+    if not models:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "No models are available in the pool yet. Start a worker that serves a "
+                "model (or pull one into its Ollama), then retry."
+            ),
+        )
     if requested and requested in models:
         return requested
     default = os.environ.get("LFHAI_DEFAULT_MODEL", "").strip()
@@ -172,7 +181,7 @@ async def chat_completions(req: SubmitTaskRequest):
     downstream SSE stream) requests on the same endpoint.
     """
     payload = req.model_dump()
-    payload["model"] = _resolve_model(payload.get("model"))
+    payload["model"] = await _resolve_model(payload.get("model"))
 
     if req.stream:
         async def proxy_stream():
@@ -207,7 +216,7 @@ async def chat_completions(req: SubmitTaskRequest):
 async def chat_completions_stream(req: SubmitTaskRequest):
     """Streaming chat completions endpoint."""
     req.stream = True
-    req.model = _resolve_model(req.model)
+    req.model = await _resolve_model(req.model)
     try:
         async with httpx.AsyncClient(timeout=300.0) as client:
             async with client.stream(
@@ -271,7 +280,7 @@ async def anthropic_messages(request: Request):
     """
     body = await request.json()
     openai_payload = _anthropic_to_openai(body)
-    openai_payload["model"] = _resolve_model(openai_payload.get("model"))
+    openai_payload["model"] = await _resolve_model(openai_payload.get("model"))
 
     if not body.get("stream"):
         try:

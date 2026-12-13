@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -39,6 +40,7 @@ class ContributionConfig:
     bind_lan: bool = True
     advertise_ip: str | None = None
     model_dir: str = ""
+    ollama_url: str = "http://localhost:11434"
     llamacpp_bin: str = "llama-server"
     rpc_bin: str = "ggml-rpc-server"
     threads: int = 0
@@ -140,6 +142,8 @@ class Contribution:
             str(cfg.worker_port),
             "-cr",
             str(_credentials_path()),
+            "-o",
+            cfg.ollama_url or "http://localhost:11434",
             "--advertise-ip",
             advert,
             "--rpc-bind",
@@ -360,6 +364,10 @@ def ensure_ollama(ollama_url: str = "http://localhost:11434", timeout: float = 8
 
     if _up():
         return True
+    host = urllib.parse.urlparse(ollama_url).hostname or ""
+    if host not in ("", "localhost", "127.0.0.1", "::1"):
+        log.warning("remote Ollama at %s is unreachable", ollama_url)
+        return False
     exe = shutil.which("ollama") or shutil.which("ollama.exe")
     if not exe:
         log.warning("Ollama is not installed; contributing without a local model backend")
@@ -411,6 +419,7 @@ def auto_config(controller_url: str, join_token: str = "") -> ContributionConfig
         bind_lan=True,
         advertise_ip=None,
         model_dir=model_dir,
+        ollama_url=os.environ.get("LFHAI_OLLAMA_URL", "http://localhost:11434"),
         llamacpp_bin=_bundled_bin(os.environ.get("LFHAI_LLAMACPP_BIN", "llama-server")),
         rpc_bin=_bundled_bin(os.environ.get("LFHAI_RPC_BIN", "ggml-rpc-server")),
         join_token=join_token.strip(),
