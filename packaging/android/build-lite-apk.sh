@@ -7,7 +7,7 @@ SRC="${SRC:-$ROOT/apps/android-lite/src}"
 MANIFEST="${MANIFEST:-$ROOT/apps/android-lite/AndroidManifest.xml}"
 OUT="${OUT:-$ROOT/dist/lfhai-node-0.2.0-autojoin.apk}"
 LIB_SOURCE="${LIB_SOURCE:-$ROOT/dist/app-debug.apk}"
-KS="${KS:-/tmp/debug.keystore}"
+KS="${KS:-$HOME/.lfhai/debug.keystore}"
 WORK="${WORK:-/tmp/lfhai-lite-build}"
 
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/home/pro/Android/Sdk}}"
@@ -22,6 +22,7 @@ done
 command -v javac >/dev/null || { echo "missing javac" >&2; exit 1; }
 
 if [[ ! -f "$KS" ]]; then
+  mkdir -p "$(dirname "$KS")"
   keytool -genkeypair -keystore "$KS" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1

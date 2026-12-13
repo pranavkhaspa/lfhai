@@ -43,6 +43,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 
@@ -107,6 +108,7 @@ public class MainActivity extends Activity {
     private TextView currentAssistant;
 
     private volatile boolean streaming = false;
+    private volatile boolean streamGotData = false;
     private boolean chatOpen = false;
 
     private final int colorBg = BG;
@@ -634,16 +636,41 @@ public class MainActivity extends Activity {
         }
         try {
             JSONArray array = new JSONArray(nodes);
-            int online = 0;
-            nodesContainer.removeAllViews();
+            LinkedHashMap<String, JSONObject> reps = new LinkedHashMap<>();
+            LinkedHashMap<String, Boolean> groupOnline = new LinkedHashMap<>();
+            LinkedHashMap<String, Integer> groupRpc = new LinkedHashMap<>();
             for (int i = 0; i < array.length(); i++) {
                 JSONObject node = array.getJSONObject(i);
-                if ("online".equals(node.optString("status"))) {
+                String host = node.optString("hostname", "node");
+                boolean on = "online".equals(node.optString("status"));
+                JSONObject res = node.optJSONObject("resources");
+                int r = rpcMemory(node.optJSONObject("capabilities"));
+                if (!reps.containsKey(host)) {
+                    reps.put(host, res);
+                    groupOnline.put(host, on);
+                    groupRpc.put(host, r);
+                } else {
+                    groupOnline.put(host, groupOnline.get(host) || on);
+                    groupRpc.put(host, groupRpc.get(host) + r);
+                    JSONObject cur = reps.get(host);
+                    boolean curGpu = cur != null && cur.optJSONObject("gpu") != null;
+                    if (res != null && res.optJSONObject("gpu") != null && !curGpu) {
+                        reps.put(host, res);
+                    }
+                }
+            }
+            int online = 0;
+            for (Boolean b : groupOnline.values()) {
+                if (b) {
                     online++;
                 }
-                nodesContainer.addView(nodeCard(node));
             }
-            nodesHeader.setText("CLUSTER  ·  " + online + "/" + array.length() + " ONLINE");
+            nodesContainer.removeAllViews();
+            for (String host : reps.keySet()) {
+                nodesContainer.addView(
+                        nodeCard(host, groupOnline.get(host), reps.get(host), groupRpc.get(host)));
+            }
+            nodesHeader.setText("CLUSTER  ·  " + online + "/" + reps.size() + " ONLINE");
         } catch (Exception e) {
             nodesHeader.setText("CLUSTER");
         }
@@ -668,25 +695,19 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View nodeCard(JSONObject node) {
+    private View nodeCard(String host, boolean on, JSONObject res, int rpc) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setPadding(dp(14), dp(12), dp(14), dp(12));
-        String status = node.optString("status", "?");
-        boolean on = "online".equals(status);
         c.setBackground(rounded(CARD2, 14, on ? BORDER : 0x33FF5D6C, 1));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
         lp.setMargins(0, dp(8), 0, 0);
         c.setLayoutParams(lp);
 
-        JSONObject res = node.optJSONObject("resources");
-        JSONObject caps = node.optJSONObject("capabilities");
-        String host = node.optString("hostname", "node");
         String ip = res != null ? res.optString("ip", "") : "";
         int cores = res != null ? res.optInt("cores") : 0;
         long total = res != null ? res.optLong("memory_total_bytes") : 0;
         long avail = res != null ? res.optLong("memory_available_bytes") : 0;
-        int rpc = rpcMemory(caps);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -890,14 +911,26 @@ public class MainActivity extends Activity {
         final String controller = base;
         new Thread(
                         () -> {
-                            boolean ok = streamChat(gateway, sendModel, prompt);
-                            if (!ok) {
-                                ok = streamChat(controller, sendModel, prompt);
+                            streamGotData = false;
+                            boolean ok = false;
+                            for (int attempt = 0; attempt < 4 && !ok && !streamGotData; attempt++) {
+                                if (attempt > 0) {
+                                    try {
+                                        Thread.sleep(500L * attempt);
+                                    } catch (InterruptedException ie) {
+                                        break;
+                                    }
+                                }
+                                ok = streamChat(gateway, sendModel, prompt);
+                                if (!ok && !streamGotData) {
+                                    ok = streamChat(controller, sendModel, prompt);
+                                }
                             }
-                            if (!ok && currentAssistant != null) {
+                            final boolean reached = ok || streamGotData;
+                            if (!reached && currentAssistant != null) {
                                 runOnUiThread(
                                         () -> currentAssistant.setText(
-                                                "Couldn't reach the cluster. It may still be starting."));
+                                                "Couldn't reach the cluster after retrying. Check your connection and try again."));
                             }
                             runOnUiThread(() -> streaming = false);
                         })
@@ -916,14 +949,17 @@ public class MainActivity extends Activity {
             body.put("temperature", 0.7);
             body.put("max_tokens", 2048);
 
+            byte[] payload = body.toString().getBytes("UTF-8");
             conn = (HttpURLConnection) new URL(base + "/v1/chat/completions").openConnection();
-            conn.setConnectTimeout(6000);
+            conn.setConnectTimeout(12000);
             conn.setReadTimeout(300000);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("Connection", "close");
+            conn.setFixedLengthStreamingMode(payload.length);
             OutputStream out = conn.getOutputStream();
-            out.write(body.toString().getBytes("UTF-8"));
+            out.write(payload);
             out.flush();
             out.close();
 
@@ -953,6 +989,7 @@ public class MainActivity extends Activity {
                 String delta = extractDelta(data);
                 if (!delta.isEmpty()) {
                     appendAssistant(delta);
+                    streamGotData = true;
                 }
             }
             reader.close();
