@@ -56,9 +56,11 @@ def run(argv: list[str]) -> int:
     from lfhai.desktop import harness
     old_home = os.environ.get("HOME")
     old_xdg = os.environ.get("XDG_CONFIG_HOME")
+    old_appdata = os.environ.get("APPDATA")
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["HOME"] = tmp
         os.environ["XDG_CONFIG_HOME"] = str(Path(tmp) / ".config")
+        os.environ["APPDATA"] = tmp
         model = models[0] if models else "pool-model"
         for key in ("opencode", "claude", "pi"):
             try:
@@ -74,7 +76,7 @@ def run(argv: list[str]) -> int:
             except Exception as exc:  # noqa: BLE001
                 _fail(f"{key}: {exc}")
                 failures += 1
-        oc = Path(tmp) / ".config" / "opencode" / "opencode.json"
+        oc = (Path(tmp) if os.name == "nt" else Path(tmp) / ".config") / "opencode" / "opencode.json"
         try:
             data = json.loads(oc.read_text())
             assert data["provider"]["lfhai"]["options"]["baseURL"] == found.openai_base
@@ -83,6 +85,10 @@ def run(argv: list[str]) -> int:
             _fail(f"opencode.json invalid: {exc}")
             failures += 1
     os.environ["HOME"] = old_home or ""
+    if old_appdata is None:
+        os.environ.pop("APPDATA", None)
+    else:
+        os.environ["APPDATA"] = old_appdata
     if old_xdg is None:
         os.environ.pop("XDG_CONFIG_HOME", None)
     else:

@@ -118,10 +118,20 @@ Package `lfhai/desktop/`:
 - `lfhai-desktop.desktop` — menu entry.
 
 **Status:** Linux built & tested (`dist/lfhai-desktop`, 46 MB onefile; selftest
-PASS, GUI launches, binary also dispatches `worker start`). Windows **cannot be
-cross-compiled** from Linux with PyInstaller — run `build-windows.ps1` on Windows
-or in a Bottles/Wine prefix that has Windows Python. A Windows source bundle is
-shipped in the release; the exe must be produced there.
+PASS, GUI launches, binary also dispatches `worker start`).
+
+**Windows built & tested** under Wine (Wine 11, Windows Python 3.11 in `~/.wine`
+at `C:\Python311`, tkinter included): `dist-win/lfhai-desktop.exe` (18 MB onefile).
+`wine dist-win/lfhai-desktop.exe --selftest` → **all checks PASS**. Rebuild:
+
+```
+wine 'C:\Python311\python.exe' -m pip install --force-reinstall --no-deps 'Z:\home\pro\lfhai'
+wine 'C:\Python311\python.exe' -m PyInstaller --noconfirm --clean \
+  --distpath 'Z:\home\pro\lfhai\dist-win' --workpath 'Z:\home\pro\lfhai\dist-win\build' \
+  'Z:\home\pro\lfhai\packaging\desktop\lfhai-desktop.spec'
+```
+
+(`build-windows.ps1` does the same on a real Windows box.)
 
 ## 7. Android app
 
@@ -155,13 +165,12 @@ on signature mismatch. Not debuggable → use `uiautomator dump` + `input tap/te
   post-reboot "only 2 models" boot race (Ollama not ready when worker scanned).
 - Boot autostart (4 systemd user services, no login needed) — verified on reboot.
 - Stale offline registry nodes pruned (`DELETE /api/v1/nodes/{id}`).
-- Desktop app (Linux) built, tested, packaged; Windows build scripts ready.
+- Desktop app (Linux **and Windows**) built, tested, packaged; Windows exe
+  produced + selftest-verified under Wine (Windows Python 3.11).
 - Android 0.4.2-wifi APK built & tested end-to-end over Wi-Fi (chat round-trip).
 
 ## 10. What is PENDING / next
 
-- Produce the actual Windows `lfhai-desktop.exe` (needs Windows or a Bottles/Wine
-  prefix with Windows Python — not cross-compilable here).
 - Bring the UNO Q into the pool (start a worker; it's on the Infinix hotspot —
   better to put it on Kumar4g or keep Tailscale).
 - Close the 35B capacity gap (add UNO Q/phones/DDR3 memory or disk offload).
@@ -171,9 +180,8 @@ on signature mismatch. Not debuggable → use `uiautomator dump` + `input tap/te
 
 Final desktop/cluster release on GitHub with assets:
 - `lfhai-desktop` (Linux onefile)
+- `lfhai-desktop.exe` (Windows onefile)
 - `lfhai-node-0.4.2-wifi.apk` (Android)
-- `lfhai-desktop-windows-src.zip` (Windows source + build scripts; build exe on
-  Windows)
 
 Old releases and stale `dist/` APKs are removed; only the current build of each
 platform is kept.
