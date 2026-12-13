@@ -144,9 +144,7 @@ async def test_join_token_is_single_use(client):
 async def test_join_with_expired_token(client):
     import time
 
-    _, token_secret, _ = await controller_module.registry.create_join_token(
-        ttl_seconds=0.001
-    )
+    _, token_secret, _ = await controller_module.registry.create_join_token(ttl_seconds=0.001)
     time.sleep(0.01)
     resp = await client.post(
         "/api/v1/nodes/join",
@@ -285,6 +283,20 @@ async def test_heartbeat_with_wrong_secret(client):
 async def test_list_models(client):
     creds = await join_node(client, models=["llama3", "whisper"])
     assert creds
+    # A joined-but-not-registered node is pending and must not advertise models.
+    resp = await client.get("/v1/models")
+    assert resp.status_code == 200
+    pending_ids = [m["id"] for m in resp.json()["data"]]
+    assert "llama3" not in pending_ids
+    assert "whisper" not in pending_ids
+
+    resp = await register_node(
+        client,
+        creds,
+        capabilities={"models": ["llama3", "whisper"], "has_gpu": True},
+    )
+    assert resp.status_code == 200, resp.text
+
     resp = await client.get("/v1/models")
     assert resp.status_code == 200
     data = resp.json()

@@ -129,6 +129,7 @@ app = FastAPI(title="lfhai Controller", version="0.1.0", lifespan=lifespan)
 
 # --- Node Management ---
 
+
 async def _admit_node(node_info: NodeInfo, reuse_existing: bool = False) -> JoinResponse:
     """Register a node, mint its secret, and leave it PENDING until heartbeat.
 
@@ -195,9 +196,7 @@ async def autojoin_cluster(req: AutoJoinRequest, request: Request) -> JoinRespon
 
 
 @app.post("/api/v1/nodes/register")
-async def register_node(
-    node: NodeInfo, authorization: str | None = Header(default=None)
-) -> dict:
+async def register_node(node: NodeInfo, authorization: str | None = Header(default=None)) -> dict:
     secret = _bearer_secret(authorization)
     if not await registry.verify_node(node.node_id, secret or ""):
         raise HTTPException(status_code=401, detail=f"Not authorized. {JOIN_GUIDANCE}")
@@ -209,9 +208,7 @@ async def register_node(
 
 
 @app.post("/api/v1/nodes/heartbeat")
-async def node_heartbeat(
-    hb: Heartbeat, authorization: str | None = Header(default=None)
-) -> dict:
+async def node_heartbeat(hb: Heartbeat, authorization: str | None = Header(default=None)) -> dict:
     existing = await registry.get_node(hb.node_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Node not registered")
@@ -249,6 +246,7 @@ async def remove_node(node_id: str) -> dict:
 
 
 # --- Task Management ---
+
 
 async def _dispatch_to_worker(
     worker_url: str,
@@ -316,7 +314,7 @@ async def chat_completions(req: SubmitTaskRequest):
         raise HTTPException(
             status_code=503,
             detail=f"No dispatch credential for node '{node.node_id}'. "
-                   "Node must complete register before dispatch.",
+            "Node must complete register before dispatch.",
         )
 
     await task_store.create_task(req.task_id, req.model, messages)
@@ -338,6 +336,7 @@ async def chat_completions(req: SubmitTaskRequest):
         await task_store.update_task(req.task_id, status="running", started_at=time.time())
 
         if req.stream:
+
             async def proxy_sse():
                 headers = {"Authorization": f"Bearer {node_secret}"}
                 async with _httpx.AsyncClient(timeout=None) as pc:
@@ -385,10 +384,18 @@ async def chat_completions(req: SubmitTaskRequest):
 
 @app.get("/v1/models")
 async def list_models() -> dict:
-    """List all available models across the cluster."""
+    """List models that an online worker can actually serve right now.
+
+    Pending (joined but not registered), stale and offline nodes are skipped so
+    clients never see models that would only fail to dispatch (e.g. a 503 "No
+    worker has a GGUF file").
+    """
+    await registry.mark_offline_stale_nodes()
     nodes = await registry.list_nodes()
     models = set()
     for node in nodes:
+        if node.status not in (NodeStatus.ONLINE, NodeStatus.BUSY):
+            continue
         models.update(node.capabilities.models)
     return {
         "object": "list",

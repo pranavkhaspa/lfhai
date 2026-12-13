@@ -91,6 +91,7 @@ class App(tk.Tk):
         self._user_stopped = False
         self._auto_started = False
         self._pending_start = False
+        self._configured_models: set[str] = set()
         self._chat_streaming = False
         self._chat_stream_text = ""
         self._chat_header_done = False
@@ -514,6 +515,7 @@ class App(tk.Tk):
         self.refresh_async()
         self._update_harness_status()
         self._refresh_chat_models()
+        self._configured_models = set(models)
         self._auto_configure_harnesses()
         if self._pending_start and not self.contribution.running:
             self._pending_start = False
@@ -544,7 +546,8 @@ class App(tk.Tk):
         except Exception as exc:  # noqa: BLE001
             log.warning("node list failed: %s", exc)
             nodes = []
-        self.q.put(("refreshed", (hub, nodes)))
+        models = client._models_from_nodes(nodes)
+        self.q.put(("refreshed", (hub, nodes, models)))
 
     def _tick(self) -> None:
         if self.discovery is None:
@@ -944,10 +947,16 @@ class App(tk.Tk):
                     self.client = None
                     self.discover_async()
                 elif kind == "refreshed":
-                    hub, nodes = payload
+                    hub, nodes, models = payload
                     if self.discovery:
                         self._render_hub(hub, self.discovery)
                     self._render_nodes(nodes)
+                    if set(models) != set(self.models):
+                        self.models = models
+                        self._refresh_chat_models()
+                        if set(models) != self._configured_models:
+                            self._configured_models = set(models)
+                            self._auto_configure_harnesses()
                 elif kind == "contrib":
                     state, info = payload
                     self.contribute_btn.configure(state="normal")

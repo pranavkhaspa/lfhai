@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import httpx
 
 from lfhai.models import NodeInfo
@@ -49,7 +51,35 @@ class HubClient:
         except Exception:
             return False
 
+    def _models_from_nodes(self, nodes: list[dict], timeout: float = 35.0) -> list[str]:
+        """Models an online, recently-heartbeated worker can actually serve.
+
+        Filters out pending/offline nodes and nodes whose heartbeat has lapsed
+        but which the controller has not reaped yet, so the UI never offers a
+        model that would fail to dispatch.
+        """
+        now = time.time()
+        models: set[str] = set()
+        for node in nodes:
+            if node.get("status") not in ("online", "busy"):
+                continue
+            heartbeat = float(node.get("last_heartbeat") or 0)
+            if heartbeat and now - heartbeat > timeout:
+                continue
+            caps = node.get("capabilities") or {}
+            for mid in caps.get("models") or []:
+                if mid:
+                    models.add(str(mid))
+        return sorted(models)
+
     def models(self) -> list[str]:
+        """Runnable models across the pool (online workers with the artifact)."""
+        try:
+            runnable = self._models_from_nodes(self.nodes())
+        except Exception:
+            runnable = []
+        if runnable:
+            return runnable
         try:
             data = self._get("/v1/models").json()
         except Exception:
